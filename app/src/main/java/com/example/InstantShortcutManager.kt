@@ -9,6 +9,7 @@ import android.content.pm.PackageManager
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -438,6 +439,7 @@ object InstantShortcutManager {
             return false
         }
         return try {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return false
             val telecom = context.getSystemService(Context.TELECOM_SERVICE) as TelecomManager
             @Suppress("DEPRECATION")
             telecom.endCall()

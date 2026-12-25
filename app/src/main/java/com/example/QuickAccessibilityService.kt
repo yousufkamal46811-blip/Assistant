@@ -153,7 +153,9 @@ class QuickAccessibilityService : AccessibilityService() {
         mainHandler.post {
             setFloatingPillTemporarilyHidden(true)
             mainHandler.postDelayed({
-                performGlobalAction(GLOBAL_ACTION_TAKE_SCREENSHOT)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    performGlobalAction(GLOBAL_ACTION_TAKE_SCREENSHOT)
+                }
                 mainHandler.postDelayed({
                     restoreFloatingPillIfEnabled()
                 }, 450L)

@@ -5,6 +5,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Rect
 import android.hardware.HardwareBuffer
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
@@ -48,6 +49,16 @@ object ScreenTranslateController {
 
     fun startScreenTranslate(context: Context, extraDelayMs: Long = 0L) {
         val appContext = context.applicationContext
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            mainHandler.post {
+                Toast.makeText(
+                    appContext,
+                    "স্ক্রিন ট্রান্সলেটের জন্য Android 11 বা নতুন ভার্সন প্রয়োজন",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+            return
+        }
         val service = QuickAccessibilityService.instance
         if (service == null) {
             mainHandler.post {
@@ -145,6 +156,10 @@ object ScreenTranslateController {
 
     private suspend fun captureScreenBitmap(service: QuickAccessibilityService): Bitmap? =
         suspendCancellableCoroutine { cont ->
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+                if (cont.isActive) cont.resume(null)
+                return@suspendCancellableCoroutine
+            }
             try {
                 service.takeScreenshot(
                     Display.DEFAULT_DISPLAY,

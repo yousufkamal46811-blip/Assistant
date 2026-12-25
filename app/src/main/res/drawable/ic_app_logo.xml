@@ -1,46 +1,27 @@
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
-    xmlns:aapt="http://schemas.android.com/aapt"
     android:width="108dp"
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
     <!-- Deep obsidian rounded background -->
     <path
-        android:pathData="M24,6 L84,6 A18,18 0 0 1 102,24 L102,84 A18,18 0 0 1 84,102 L24,102 A18,18 0 0 1 6,84 L6,24 A18,18 0 0 1 24,6 Z">
-        <aapt:attr name="android:fillColor">
-            <gradient
-                android:endX="100"
-                android:endY="100"
-                android:startX="8"
-                android:startY="8"
-                android:type="linear">
-                <item android:color="#FF0E1730" android:offset="0" />
-                <item android:color="#FF09222C" android:offset="1" />
-            </gradient>
-        </aapt:attr>
-    </path>
+        android:fillColor="#FF0E1730"
+        android:pathData="M24,6 L84,6 A18,18 0 0 1 102,24 L102,84 A18,18 0 0 1 84,102 L24,102 A18,18 0 0 1 6,84 L6,24 A18,18 0 0 1 24,6 Z" />
+    <!-- Secondary inner bevel -->
+    <path
+        android:fillColor="#FF09222C"
+        android:pathData="M28,12 L80,12 A16,16 0 0 1 96,28 L96,80 A16,16 0 0 1 80,96 L28,96 A16,16 0 0 1 12,80 L12,28 A16,16 0 0 1 28,12 Z" />
     <!-- Luminous outer ring -->
     <path
         android:fillColor="#00000000"
         android:pathData="M54,19 A35,35 0 1 1 53.99,19 Z"
-        android:strokeWidth="3.5">
-        <aapt:attr name="android:strokeColor">
-            <gradient
-                android:endX="89"
-                android:endY="89"
-                android:startX="19"
-                android:startY="19"
-                android:type="linear">
-                <item android:color="#FF00E5C0" android:offset="0" />
-                <item android:color="#FF4DA3FF" android:offset="1" />
-            </gradient>
-        </aapt:attr>
-    </path>
-    <!-- Inner subtle glow circle -->
+        android:strokeColor="#FF00E5C0"
+        android:strokeWidth="3.5" />
+    <!-- Inner glow disc -->
     <path
-        android:fillColor="#2200D4B4"
+        android:fillColor="#2800D4B4"
         android:pathData="M54,28 A26,26 0 1 1 53.99,28 Z" />
-    <!-- Stylized Bangla translation glyph / bridge waves -->
+    <!-- Stylized Bangla translation glyph -->
     <path
         android:fillColor="#FF00E5C0"
         android:pathData="M34,42 L74,42 L74,47.5 L62.5,47.5 L62.5,67 L56.5,67 L56.5,47.5 L49.5,47.5 C49.5,58 44,65.5 34.5,69 L32,63.5 C39,61 43,55.5 43.5,47.5 L34,47.5 Z" />
@@ -48,7 +29,7 @@
     <path
         android:fillColor="#FF4DA3FF"
         android:pathData="M71,59 A5.5,5.5 0 1 1 70.99,59 Z" />
-    <!-- Quick lightning / mic bar -->
+    <!-- Quick bar -->
     <path
         android:fillColor="#FFFFFFFF"
         android:pathData="M43,75 L65,75 A2.5,2.5 0 0 1 65,80 L43,80 A2.5,2.5 0 0 1 43,75 Z" />

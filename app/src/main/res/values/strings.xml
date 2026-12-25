@@ -1,0 +1,7 @@
+<resources>
+    <string name="app_name">Bangla Quick Assist</string>
+    <string name="accessibility_service_label">Bangla Quick Assist (স্ক্রিন ট্রান্সলেট ও শর্টকাট)</string>
+    <string name="accessibility_service_description">স্ক্রিনের যেকোনো লেখা এক ট্যাপে বাংলায় অনুবাদ করতে, নেভিগেশন বাটন চালু করতে, স্ক্রিনশট নিতে এবং ভয়েস কমান্ড চালাতে এই সার্ভিসটি প্রয়োজন।</string>
+    <string name="voice_interaction_service_label">Bangla Quick Assist</string>
+    <string name="tile_screen_translate_label">Screen Translate</string>
+</resources>

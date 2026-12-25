@@ -1,0 +1,6 @@
+{
+  "name": "Bangla Quick Assist",
+  "description": "Fast 1-tap screen Bangla translator and offline voice shortcut assistant for iQOO OriginOS",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

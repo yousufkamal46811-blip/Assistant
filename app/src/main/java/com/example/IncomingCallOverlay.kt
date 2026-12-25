@@ -91,6 +91,7 @@ class IncomingCallOverlay(
 
         container.addView(btnRow)
 
+        @Suppress("DEPRECATION")
         val params = WindowManager.LayoutParams(
             context.resources.displayMetrics.widthPixels - dp(28),
             WindowManager.LayoutParams.WRAP_CONTENT,

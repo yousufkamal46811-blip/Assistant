@@ -1,6 +1,7 @@
 package com.example
 
 import android.accessibilityservice.AccessibilityService
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.service.quicksettings.Tile
@@ -26,7 +27,11 @@ class TranslateTileService : TileService() {
         super.onClick()
         val service = QuickAccessibilityService.instance
         if (service != null) {
-            service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_DISMISS_NOTIFICATION_SHADE)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                service.performGlobalAction(
+                    AccessibilityService.GLOBAL_ACTION_DISMISS_NOTIFICATION_SHADE
+                )
+            }
             handler.postDelayed({
                 ScreenTranslateController.startScreenTranslate(this)
             }, 350L)

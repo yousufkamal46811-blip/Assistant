@@ -31,12 +31,12 @@ jobs:
           yes | "$SDKMANAGER" --sdk_root="$SDK_DIR" --licenses > /dev/null || true
           "$SDKMANAGER" --sdk_root="$SDK_DIR" "platform-tools" "platforms;android-34" "build-tools;34.0.0"
 
-      - name: Set up Gradle
+      - name: Set up Gradle 8.10.2
         uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: '8.7'
+          gradle-version: '8.10.2'
 
-      - name: Ensure debug keystore and build APK
+      - name: Ensure debug keystores exist and build APK
         run: |
           mkdir -p "$HOME/.android"
           if [ ! -f "$HOME/.android/debug.keystore" ]; then
@@ -50,6 +50,10 @@ jobs:
               -validity 10000 \
               -dname "CN=Android Debug,O=Android,C=US"
           fi
+          if [ ! -f "debug.keystore" ]; then
+            cp "$HOME/.android/debug.keystore" "debug.keystore"
+          fi
+          gradle --version
           gradle assembleDebug --no-daemon --stacktrace
 
       - name: Upload APK artifact

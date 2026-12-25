@@ -1,6 +1,7 @@
 package com.example
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -406,6 +407,7 @@ object InstantShortcutManager {
         }
     }
 
+    @SuppressLint("MissingPermission")
     fun answerRingingCall(context: Context): Boolean {
         if (ContextCompat.checkSelfPermission(
                 context,
@@ -425,6 +427,7 @@ object InstantShortcutManager {
         }
     }
 
+    @SuppressLint("MissingPermission")
     fun endOrRejectCall(context: Context): Boolean {
         if (ContextCompat.checkSelfPermission(
                 context,

@@ -1,6 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    xmlns:tools="http://schemas.android.com/tools">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <!-- Network for Google Translate GTX endpoint -->
     <uses-permission android:name="android.permission.INTERNET" />
@@ -9,44 +8,6 @@
     <!-- Overlays and Battery Optimization exemption for OriginOS -->
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
-
-    <!-- Voice commands, Torch, Vibrate -->
-    <uses-permission android:name="android.permission.RECORD_AUDIO" />
-    <uses-permission android:name="android.permission.VIBRATE" />
-
-    <!-- Instant App Launching -->
-    <uses-permission
-        android:name="android.permission.QUERY_ALL_PACKAGES"
-        tools:ignore="QueryAllPackagesPermission" />
-
-    <!-- Hands-free Call Receive / Cut / Direct Dial -->
-    <uses-permission android:name="android.permission.READ_PHONE_STATE" />
-    <uses-permission android:name="android.permission.ANSWER_PHONE_CALLS" />
-    <uses-permission android:name="android.permission.CALL_PHONE" />
-    <uses-permission android:name="android.permission.READ_CONTACTS" />
-
-    <uses-feature
-        android:name="android.hardware.telephony"
-        android:required="false" />
-    <uses-feature
-        android:name="android.hardware.camera.flash"
-        android:required="false" />
-    <uses-feature
-        android:name="android.hardware.microphone"
-        android:required="false" />
-
-    <queries>
-        <intent>
-            <action android:name="android.intent.action.MAIN" />
-            <category android:name="android.intent.category.LAUNCHER" />
-        </intent>
-        <intent>
-            <action android:name="android.speech.RecognitionService" />
-        </intent>
-        <intent>
-            <action android:name="android.intent.action.TTS_SERVICE" />
-        </intent>
-    </queries>
 
     <application
         android:allowBackup="true"
@@ -60,7 +21,7 @@
         android:theme="@android:style/Theme.Material.NoActionBar"
         android:usesCleartextTraffic="false">
 
-        <!-- Main Setup & Test Dashboard -->
+        <!-- Main Setup & Settings Dashboard -->
         <activity
             android:name="com.example.MainActivity"
             android:exported="true"
@@ -73,7 +34,7 @@
             </intent-filter>
         </activity>
 
-        <!-- Translucent Digital Assistant Trigger Activity (Home button / Voice / Search long press) -->
+        <!-- Translucent Digital Assistant Trigger Activity (Home button / Search long press) -->
         <activity
             android:name="com.example.AssistTriggerActivity"
             android:excludeFromRecents="true"
@@ -130,7 +91,7 @@
             </intent-filter>
         </service>
 
-        <!-- Accessibility Service for 1-tap Nav Button, Silent Screenshot, Node Reading, Overlays, Call Monitor -->
+        <!-- Accessibility Service for 1-tap Nav Button, Silent Screenshot, Node Reading, Overlays -->
         <service
             android:name="com.example.QuickAccessibilityService"
             android:exported="true"

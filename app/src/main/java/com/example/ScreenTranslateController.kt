@@ -44,7 +44,7 @@ object ScreenTranslateController {
         val overlay = activeOverlay
         activeOverlay = null
         overlay?.dismiss()
-        QuickAccessibilityService.instance?.restoreFloatingPillIfEnabled()
+        QuickAccessibilityService.instance?.restoreEdgeDotIfEnabled()
     }
 
     fun startScreenTranslate(context: Context, extraDelayMs: Long = 0L) {
@@ -59,6 +59,7 @@ object ScreenTranslateController {
             }
             return
         }
+
         val service = QuickAccessibilityService.instance
         if (service == null) {
             mainHandler.post {
@@ -82,27 +83,27 @@ object ScreenTranslateController {
             return
         }
 
-        // Cancel any previous run and remove existing overlay before capturing fresh frame
         activeJob?.cancel()
         activeOverlay?.dismiss()
         activeOverlay = null
 
+        val targetLang = PrefsHelper.getDefaultTargetLang(appContext)
+
         activeJob = scope.launch {
             try {
-                // Hide floating quick pill so it never appears inside the screenshot
-                service.setFloatingPillTemporarilyHidden(true)
+                // Hide tiny Edge Dot for 90ms so it never shows inside screenshot
+                service.setEdgeDotTemporarilyHidden(true)
                 if (extraDelayMs > 0L) {
                     delay(extraDelayMs)
                 }
-                delay(80L)
+                delay(90L)
 
-                // Simultaneously read visible Accessibility text nodes & take silent screenshot
+                // Capture visible Accessibility nodes (Cyrillic, Chinese, English, Arabic, etc.) + screenshot
                 val accessibilityBlocks = collectAccessibilityBlocks(service)
                 val bitmap = captureScreenBitmap(service)
 
-                // Keep pill hidden while translation overlay is visible
                 if (bitmap == null) {
-                    service.restoreFloatingPillIfEnabled()
+                    service.restoreEdgeDotIfEnabled()
                     Toast.makeText(
                         appContext,
                         "স্ক্রিনশট নেওয়া যায়নি, আবার চেষ্টা করুন",
@@ -111,45 +112,46 @@ object ScreenTranslateController {
                     return@launch
                 }
 
-                // Immediately show frozen screenshot overlay with glowing border + loading chip
+                // Immediately show frozen screenshot overlay with top language switcher & loading badge
                 val overlay = ScreenTranslateOverlayView(
                     context = service,
                     screenshot = bitmap,
-                    onDismissRequest = { dismissOverlay() },
-                    onVoiceCommandRequest = {
-                        dismissOverlay()
-                        mainHandler.postDelayed({
-                            InstantShortcutManager.startGeneralVoiceCommand(service)
-                        }, 180L)
-                    }
+                    initialTargetLang = targetLang,
+                    onDismissRequest = { dismissOverlay() }
                 )
                 activeOverlay = overlay
                 overlay.show()
 
-                // Run bundled ML Kit OCR (Chinese + English/Latin) on captured Bitmap
+                // Run ML Kit Chinese + Latin OCR on the software ARGB_8888 Bitmap
                 val ocrBlocks = withContext(Dispatchers.Default) {
                     runChineseLatinOcr(bitmap)
                 }
 
-                // Merge ML Kit + non-overlapping Accessibility text blocks, skipping pure Bangla
+                // Merge non-overlapping rects (IoU < 0.5) — do NOT drop any script!
                 val mergedBlocks = withContext(Dispatchers.Default) {
-                    mergeAndFilterBlocks(ocrBlocks, accessibilityBlocks, bitmap.width, bitmap.height)
+                    mergeAllScriptBlocks(ocrBlocks, accessibilityBlocks, bitmap.width, bitmap.height)
                 }
 
                 if (mergedBlocks.isEmpty()) {
-                    overlay.showMessage("স্ক্রিনে অনুবাদযোগ্য লেখা পাওয়া যায়নি")
+                    overlay.showStatusMessage(
+                        if (targetLang == LANG_ENGLISH) "No text detected on screen"
+                        else "স্ক্রিনে কোনো লেখা পাওয়া যায়নি"
+                    )
                     return@launch
                 }
 
-                overlay.setStatus("বাংলায় অনুবাদ করা হচ্ছে... (${mergedBlocks.size}টি অংশ)")
+                overlay.setDetectedBlocks(mergedBlocks)
+                overlay.showStatusMessage(
+                    if (targetLang == LANG_ENGLISH) "Translating to English..."
+                    else "বাংলায় অনুবাদ করা হচ্ছে..."
+                )
 
-                // Translate all detected blocks in parallel batches via Google Translate GTX
-                val translated = GoogleTranslator.translateBlocks(mergedBlocks)
-                overlay.setTranslatedBlocks(translated)
+                GoogleTranslateClient.translateBlocks(mergedBlocks, targetLang)
+                overlay.onLanguageTranslationFinished(targetLang)
             } catch (_: kotlinx.coroutines.CancellationException) {
-                // Ignored on manual close or restart
+                // Closed by user or superseded by new capture
             } catch (_: Exception) {
-                activeOverlay?.showMessage("অনুবাদে সমস্যা হয়েছে, ইন্টারনেট চেক করুন")
+                activeOverlay?.showStatusMessage("অনুবাদে সমস্যা হয়েছে, ইন্টারনেট চেক করুন")
             }
         }
     }
@@ -197,17 +199,15 @@ object ScreenTranslateController {
             }
         }
 
-    private fun collectAccessibilityBlocks(service: QuickAccessibilityService): List<TranslationBlock> {
-        val results = mutableListOf<TranslationBlock>()
+    private fun collectAccessibilityBlocks(service: QuickAccessibilityService): List<DetectedTextBlock> {
+        val results = mutableListOf<DetectedTextBlock>()
         val seen = mutableSetOf<String>()
         var nextId = 10_000
         try {
             val windows = service.windows ?: emptyList()
             for (window in windows) {
                 val root = window.root ?: continue
-                if (root.packageName == service.packageName) {
-                    continue
-                }
+                if (root.packageName == service.packageName) continue
                 traverseNode(root, results, seen) { nextId++ }
             }
             if (results.isEmpty()) {
@@ -223,23 +223,26 @@ object ScreenTranslateController {
 
     private fun traverseNode(
         node: AccessibilityNodeInfo,
-        out: MutableList<TranslationBlock>,
+        out: MutableList<DetectedTextBlock>,
         seen: MutableSet<String>,
         idProvider: () -> Int
     ) {
         if (!node.isVisibleToUser) return
-        val rawText = node.text?.toString()?.trim().orEmpty()
-        if (rawText.isNotEmpty() && !isIgnorableText(rawText)) {
+        val primaryText = node.text?.toString()?.trim().orEmpty()
+        val fallbackDesc = node.contentDescription?.toString()?.trim().orEmpty()
+        val rawText = if (primaryText.isNotEmpty()) primaryText else fallbackDesc
+
+        if (rawText.isNotEmpty() && containsMeaningfulContent(rawText)) {
             val rect = Rect()
             node.getBoundsInScreen(rect)
-            if (rect.width() >= 18 && rect.height() >= 14) {
-                val key = "${rect.left / 12}_${rect.top / 12}_$rawText"
+            if (rect.width() >= 14 && rect.height() >= 12) {
+                val normalized = rawText.replace(Regex("\\s+"), " ").trim()
+                val key = "${rect.left / 10}_${rect.top / 10}_$normalized"
                 if (seen.add(key)) {
                     out.add(
-                        TranslationBlock(
+                        DetectedTextBlock(
                             id = idProvider(),
-                            originalText = rawText.replace(Regex("\\s+"), " "),
-                            translatedText = "",
+                            originalText = normalized,
                             bounds = rect,
                             fromOcr = false
                         )
@@ -247,6 +250,7 @@ object ScreenTranslateController {
                 }
             }
         }
+
         val childCount = node.childCount
         for (i in 0 until childCount) {
             val child = node.getChild(i) ?: continue
@@ -254,25 +258,24 @@ object ScreenTranslateController {
         }
     }
 
-    private suspend fun runChineseLatinOcr(bitmap: Bitmap): List<TranslationBlock> =
+    private suspend fun runChineseLatinOcr(bitmap: Bitmap): List<DetectedTextBlock> =
         suspendCancellableCoroutine { cont ->
             val inputImage = InputImage.fromBitmap(bitmap, 0)
             chineseRecognizer.process(inputImage)
                 .addOnSuccessListener { visionText ->
-                    val out = mutableListOf<TranslationBlock>()
+                    val out = mutableListOf<DetectedTextBlock>()
                     var id = 1
                     for (block in visionText.textBlocks) {
                         for (line in block.lines) {
                             val text = line.text.trim()
                             val box = line.boundingBox ?: continue
-                            if (text.isNotEmpty() && !isIgnorableText(text) &&
-                                box.width() >= 16 && box.height() >= 12
+                            if (text.isNotEmpty() && containsMeaningfulContent(text) &&
+                                box.width() >= 14 && box.height() >= 10
                             ) {
                                 out.add(
-                                    TranslationBlock(
+                                    DetectedTextBlock(
                                         id = id++,
-                                        originalText = text.replace(Regex("\\s+"), " "),
-                                        translatedText = "",
+                                        originalText = text.replace(Regex("\\s+"), " ").trim(),
                                         bounds = Rect(box),
                                         fromOcr = true
                                     )
@@ -287,42 +290,56 @@ object ScreenTranslateController {
                 }
         }
 
-    private fun mergeAndFilterBlocks(
-        ocrBlocks: List<TranslationBlock>,
-        a11yBlocks: List<TranslationBlock>,
+    private fun mergeAllScriptBlocks(
+        ocrBlocks: List<DetectedTextBlock>,
+        a11yBlocks: List<DetectedTextBlock>,
         screenWidth: Int,
         screenHeight: Int
-    ): List<TranslationBlock> {
-        val merged = mutableListOf<TranslationBlock>()
+    ): List<DetectedTextBlock> {
+        val merged = mutableListOf<DetectedTextBlock>()
         var nextId = 1
 
-        // Prioritize ML Kit OCR lines because they have crisp visual line bounding boxes
+        // Keep Accessibility blocks with exact Russian/Chinese/Bangla/Arabic text first when bounds are compact
+        val validA11y = a11yBlocks.filter { block ->
+            val clamped = clampRect(block.bounds, screenWidth, screenHeight)
+            clamped.width() >= 14 && clamped.height() >= 12 &&
+                clamped.height() <= screenHeight * 0.45f
+        }
+
+        // Prioritize ML Kit OCR lines for clean visual line bounding boxes,
+        // EXCEPT when an overlapping Accessibility node holds Cyrillic/Bangla/Arabic text
+        // (since Chinese OCR can misread Cyrillic as Latin look-alikes!)
         for (ocr in ocrBlocks) {
             val clamped = clampRect(ocr.bounds, screenWidth, screenHeight)
-            if (clamped.width() < 16 || clamped.height() < 12) continue
-            if (isPureBangla(ocr.originalText)) continue
+            if (clamped.width() < 14 || clamped.height() < 10) continue
+
+            val betterA11y = validA11y.firstOrNull { a11y ->
+                val aRect = clampRect(a11y.bounds, screenWidth, screenHeight)
+                hasNonLatinUnicodeScript(a11y.originalText) &&
+                    !hasChineseScript(ocr.originalText) &&
+                    computeIoU(clamped, aRect) >= 0.35f
+            }
+            if (betterA11y != null) {
+                continue
+            }
             merged.add(ocr.copy(id = nextId++, bounds = clamped))
         }
 
-        // Add Accessibility nodes that don't significantly overlap existing OCR boxes
-        for (a11y in a11yBlocks) {
+        // Merge all non-overlapping Accessibility nodes (IoU < 0.5)
+        for (a11y in validA11y) {
             val clamped = clampRect(a11y.bounds, screenWidth, screenHeight)
-            if (clamped.width() < 18 || clamped.height() < 14) continue
-            if (isPureBangla(a11y.originalText)) continue
-            // Skip gigantic container nodes spanning most of the screen
-            if (clamped.height() > screenHeight * 0.45f) continue
-
             val overlaps = merged.any { existing ->
-                computeIoMin(existing.bounds, clamped) > 0.45f
+                computeIoU(existing.bounds, clamped) >= 0.5f ||
+                    (computeIoMin(existing.bounds, clamped) >= 0.72f &&
+                        existing.originalText == a11y.originalText)
             }
             if (!overlaps) {
                 merged.add(a11y.copy(id = nextId++, bounds = clamped))
             }
         }
 
-        // Sort top-to-bottom, left-to-right for predictable UX
-        return merged.sortedWith(compareBy({ it.bounds.top / 24 }, { it.bounds.left }))
-            .take(65)
+        return merged.sortedWith(compareBy({ it.bounds.top / 20 }, { it.bounds.left }))
+            .take(80)
     }
 
     private fun clampRect(rect: Rect, width: Int, height: Int): Rect = Rect(
@@ -331,6 +348,19 @@ object ScreenTranslateController {
         rect.right.coerceIn(1, max(1, width)),
         rect.bottom.coerceIn(1, max(1, height))
     )
+
+    private fun computeIoU(a: Rect, b: Rect): Float {
+        val left = max(a.left, b.left)
+        val top = max(a.top, b.top)
+        val right = min(a.right, b.right)
+        val bottom = min(a.bottom, b.bottom)
+        if (right <= left || bottom <= top) return 0f
+        val intersection = (right - left).toFloat() * (bottom - top).toFloat()
+        val areaA = max(1, a.width()).toFloat() * max(1, a.height()).toFloat()
+        val areaB = max(1, b.width()).toFloat() * max(1, b.height()).toFloat()
+        val union = areaA + areaB - intersection
+        return if (union <= 0f) 0f else intersection / union
+    }
 
     private fun computeIoMin(a: Rect, b: Rect): Float {
         val left = max(a.left, b.left)
@@ -344,27 +374,19 @@ object ScreenTranslateController {
         return intersection / min(areaA, areaB)
     }
 
-    private fun isIgnorableText(text: String): Boolean {
-        val trimmed = text.trim()
-        if (trimmed.isEmpty()) return true
-        // Skip pure punctuation, symbols, and pure digits/times like "12:45" or "88%"
-        val hasLetter = trimmed.any { ch ->
-            ch.isLetter() || ch.code in 0x4E00..0x9FFF || ch.code in 0x3400..0x4DBF ||
-                ch.code in 0x3040..0x30FF || ch.code in 0xAC00..0xD7AF
-        }
-        if (!hasLetter) return true
-        return isPureBangla(trimmed)
-    }
+    private fun containsMeaningfulContent(text: String): Boolean =
+        text.any { it.isLetterOrDigit() }
 
-    private fun isPureBangla(text: String): Boolean {
-        var banglaCount = 0
-        var foreignLetterCount = 0
-        for (ch in text) {
-            when {
-                ch.code in 0x0980..0x09FF -> banglaCount++
-                ch.isLetter() -> foreignLetterCount++
-            }
+    private fun hasNonLatinUnicodeScript(text: String): Boolean =
+        text.any { ch ->
+            ch.code in 0x0400..0x04FF || // Cyrillic (Russian)
+                ch.code in 0x0980..0x09FF || // Bangla
+                ch.code in 0x0600..0x06FF || // Arabic
+                ch.code in 0x0900..0x097F // Devanagari (Hindi)
         }
-        return banglaCount > 0 && foreignLetterCount == 0
-    }
+
+    private fun hasChineseScript(text: String): Boolean =
+        text.any { ch ->
+            ch.code in 0x4E00..0x9FFF || ch.code in 0x3400..0x4DBF
+        }
 }

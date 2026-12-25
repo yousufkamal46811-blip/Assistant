@@ -7,11 +7,10 @@ import android.os.Bundle
 import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.ComponentActivity
-import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -39,16 +38,10 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AccessibilityNew
 import androidx.compose.material.icons.rounded.BatterySaver
-import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ChevronRight
-import androidx.compose.material.icons.rounded.FlashlightOn
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Layers
-import androidx.compose.material.icons.rounded.Mic
-import androidx.compose.material.icons.rounded.PhoneInTalk
-import androidx.compose.material.icons.rounded.Screenshot
-import androidx.compose.material.icons.rounded.TouchApp
 import androidx.compose.material.icons.rounded.Translate
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -58,6 +51,8 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
@@ -70,6 +65,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
@@ -95,21 +91,19 @@ import com.example.ui.theme.BrandCyanDim
 import com.example.ui.theme.BrandEmerald
 import com.example.ui.theme.BrandEmeraldDim
 import com.example.ui.theme.BrandSky
-import com.example.ui.theme.BrandSkyDim
 import com.example.ui.theme.ObsidianBg
 import com.example.ui.theme.ObsidianCard
 import com.example.ui.theme.ObsidianCardBorder
 import com.example.ui.theme.ObsidianSurface
-import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
+import kotlin.math.roundToInt
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        AppState.setFloatingPillEnabled(PrefsHelper.isFloatingPillEnabled(this))
-        InstantShortcutManager.refreshAppIndex(this)
+        AppState.loadFromPrefs(this)
 
         setContent {
             BanglaQuickAssistTheme {
@@ -132,31 +126,16 @@ private fun DashboardScreen(modifier: Modifier = Modifier) {
     val lifecycleOwner = LocalLifecycleOwner.current
 
     var status by remember { mutableStateOf(PermissionHelper.readSetupStatus(context)) }
-    val isListening by AppState.isListening.collectAsStateWithLifecycle()
-    val recognizedText by AppState.recognizedText.collectAsStateWithLifecycle()
-    val lastFeedback by AppState.lastCommandFeedback.collectAsStateWithLifecycle()
-    val pillEnabled by AppState.floatingPillEnabled.collectAsStateWithLifecycle()
-
-    val permissionsLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestMultiplePermissions()
-    ) {
-        status = PermissionHelper.readSetupStatus(context)
-        QuickAccessibilityService.instance?.ensureCallMonitorRegistered()
-        if (!status.micAndCallGranted) {
-            Toast.makeText(
-                context,
-                "সব সুবিধা পেতে মাইক ও কল পারমিশন Allow করুন",
-                Toast.LENGTH_SHORT
-            ).show()
-        }
-    }
+    val edgeDotEnabled by AppState.edgeDotEnabled.collectAsStateWithLifecycle()
+    val dotSizeDp by AppState.dotSizeDp.collectAsStateWithLifecycle()
+    val dotOpacity by AppState.dotOpacity.collectAsStateWithLifecycle()
+    val defaultLang by AppState.defaultTargetLang.collectAsStateWithLifecycle()
 
     DisposableEffect(lifecycleOwner, context) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 status = PermissionHelper.readSetupStatus(context)
-                QuickAccessibilityService.instance?.syncFloatingPillState()
-                QuickAccessibilityService.instance?.ensureCallMonitorRegistered()
+                QuickAccessibilityService.instance?.syncEdgeDotState()
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -178,7 +157,7 @@ private fun DashboardScreen(modifier: Modifier = Modifier) {
                 )
                 drawCircle(
                     brush = Brush.radialGradient(
-                        colors = listOf(Color(0x224DA3FF), Color.Transparent),
+                        colors = listOf(Color(0x204DA3FF), Color.Transparent),
                         center = Offset(size.width * 0.9f, size.height * 0.18f),
                         radius = size.width * 0.7f
                     ),
@@ -201,47 +180,18 @@ private fun DashboardScreen(modifier: Modifier = Modifier) {
 
             HeaderBanner(completedCount = status.completedCount)
 
+            // 1. Setup Status Card
             SectionTitle(
-                text = "প্রয়োজনীয় ৫টি সেটআপ",
-                trailing = if (status.completedCount == 5) "সব প্রস্তুত" else "${status.completedCount}/৫ সম্পন্ন"
+                text = "সেটআপ স্ট্যাটাস",
+                trailing = if (status.completedCount == 4) "সব প্রস্তুত" else "${status.completedCount}/4"
             )
 
-            // Setup 1: Accessibility + Navigation Bar Button
-            SetupStepCard(
-                icon = Icons.Rounded.AccessibilityNew,
-                title = "১. Accessibility ও ন্যাভিগেশন বাটন চালু করুন",
-                subtitle = "১-ট্যাপ স্ক্রিনশট, ন্যাভিগেশন বাটন ও স্ক্রিনশট কমান্ডের জন্য",
-                isDone = status.accessibilityEnabled,
-                testTag = "setup_accessibility_card",
-                onClick = {
+            SetupStatusCard(
+                status = status,
+                onOpenAccessibility = {
                     safeStartActivity(context, Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-                }
-            )
-
-            // Setup 2: Default Digital Assistant (Home button hold)
-            SetupStepCard(
-                icon = Icons.Rounded.Home,
-                title = "২. হোম বাটনে সেট করুন (Default Digital Assistant)",
-                subtitle = "আগে OriginOS সেটিংস থেকে BlueLM Home shortcut বন্ধ করুন",
-                isDone = status.defaultAssistantEnabled,
-                testTag = "setup_assistant_card",
-                onClick = {
-                    val primary = Intent(Settings.ACTION_VOICE_INPUT_SETTINGS)
-                    val fallback = Intent(Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS)
-                    if (!safeStartActivity(context, primary)) {
-                        safeStartActivity(context, fallback)
-                    }
-                }
-            )
-
-            // Setup 3: Display Over Other Apps Overlay
-            SetupStepCard(
-                icon = Icons.Rounded.Layers,
-                title = "৩. স্ক্রিন ওভারলে পারমিশন দিন",
-                subtitle = "স্ক্রিনের ওপর বাংলা অনুবাদ ও ভাসমান বাটন দেখাতে",
-                isDone = status.overlayGranted,
-                testTag = "setup_overlay_card",
-                onClick = {
+                },
+                onOpenOverlay = {
                     val intent = Intent(
                         Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
                         Uri.parse("package:${context.packageName}")
@@ -249,29 +199,15 @@ private fun DashboardScreen(modifier: Modifier = Modifier) {
                     if (!safeStartActivity(context, intent)) {
                         safeStartActivity(context, Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION))
                     }
-                }
-            )
-
-            // Setup 4: Mic, Phone State, Answer Call, Direct Dial, Contacts
-            SetupStepCard(
-                icon = Icons.Rounded.PhoneInTalk,
-                title = "৪. মাইক ও কল রিসিভ পারমিশন দিন",
-                subtitle = "ভয়েস কমান্ড, কল ধরা/কাটা ও নাম বলে কল করার জন্য",
-                isDone = status.micAndCallGranted,
-                testTag = "setup_mic_call_card",
-                onClick = {
-                    permissionsLauncher.launch(PermissionHelper.runtimePermissions)
-                }
-            )
-
-            // Setup 5: Ignore Battery Optimization (OriginOS)
-            SetupStepCard(
-                icon = Icons.Rounded.BatterySaver,
-                title = "৫. ব্যাটারি কিলার বন্ধ করুন (OriginOS)",
-                subtitle = "ব্যাকগ্রাউন্ডে অ্যাপ বন্ধ হওয়া ঠেকাতে Unrestricted সেট করুন",
-                isDone = status.batteryIgnored,
-                testTag = "setup_battery_card",
-                onClick = {
+                },
+                onOpenAssistant = {
+                    val primary = Intent(Settings.ACTION_VOICE_INPUT_SETTINGS)
+                    val fallback = Intent(Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS)
+                    if (!safeStartActivity(context, primary)) {
+                        safeStartActivity(context, fallback)
+                    }
+                },
+                onOpenBattery = {
                     val intent = Intent(
                         Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
                         Uri.parse("package:${context.packageName}")
@@ -285,18 +221,22 @@ private fun DashboardScreen(modifier: Modifier = Modifier) {
                 }
             )
 
-            SectionTitle(text = "কুইক কন্ট্রোল ও পরীক্ষা")
+            // 2. Translation Language & Edge Dot Customization Card
+            SectionTitle(text = "অনুবাদ ভাষা ও ভাসমান বিন্দু সেটিংস")
 
-            QuickControlsCard(
-                floatingEnabled = pillEnabled,
-                isListening = isListening,
-                recognizedText = recognizedText,
-                lastFeedback = lastFeedback,
-                onToggleFloating = { checked ->
+            LanguageAndDotSettingsCard(
+                defaultLang = defaultLang,
+                edgeDotEnabled = edgeDotEnabled,
+                dotSizeDp = dotSizeDp,
+                dotOpacity = dotOpacity,
+                onSelectLang = { lang ->
+                    PrefsHelper.setDefaultTargetLang(context, lang)
+                },
+                onToggleDot = { checked ->
                     if (checked && !PermissionHelper.isOverlayGranted(context)) {
                         Toast.makeText(
                             context,
-                            "ভাসমান বাটনের জন্য আগে ৩ নম্বর ওভারলে পারমিশন দিন",
+                            "ভাসমান বিন্দুর জন্য আগে স্ক্রিন ওভারলে পারমিশন দিন",
                             Toast.LENGTH_SHORT
                         ).show()
                         val intent = Intent(
@@ -304,39 +244,56 @@ private fun DashboardScreen(modifier: Modifier = Modifier) {
                             Uri.parse("package:${context.packageName}")
                         )
                         safeStartActivity(context, intent)
-                        return@QuickControlsCard
+                        return@LanguageAndDotSettingsCard
                     }
-                    PrefsHelper.setFloatingPillEnabled(context, checked)
-                    status = PermissionHelper.readSetupStatus(context)
+                    PrefsHelper.setEdgeDotEnabled(context, checked)
                     val service = QuickAccessibilityService.instance
                     if (service != null) {
-                        service.syncFloatingPillState()
+                        service.syncEdgeDotState()
                     } else if (checked) {
                         Toast.makeText(
                             context,
-                            "ভাসমান বাটন দেখাতে ১ নম্বর Accessibility চালু করুন",
+                            "বিন্দু দেখাতে Accessibility সার্ভিস চালু করুন",
                             Toast.LENGTH_SHORT
                         ).show()
                     }
                 },
-                onTestTranslate = {
-                    ScreenTranslateController.startScreenTranslate(context)
+                onDotSizeChange = { newSize ->
+                    PrefsHelper.setDotSizeDp(context, newSize)
+                    QuickAccessibilityService.instance?.updateEdgeDotAppearance()
                 },
-                onStartVoiceShortcut = {
-                    if (!PermissionHelper.hasMicPermission(context)) {
-                        permissionsLauncher.launch(PermissionHelper.runtimePermissions)
-                    } else {
-                        InstantShortcutManager.startGeneralVoiceCommand(
-                            context = context,
-                            showFloatingOverlay = false
-                        )
-                    }
+                onDotOpacityChange = { newOpacity ->
+                    PrefsHelper.setDotOpacity(context, newOpacity)
+                    QuickAccessibilityService.instance?.updateEdgeDotAppearance()
                 }
             )
 
-            SectionTitle(text = "তাৎক্ষণিক বাংলা ভয়েস কমান্ড")
-
-            VoiceCommandsReferenceCard()
+            // 3. Test Button
+            Button(
+                onClick = { ScreenTranslateController.startScreenTranslate(context) },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(56.dp)
+                    .testTag("test_screen_translate_button"),
+                shape = RoundedCornerShape(18.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = BrandCyan,
+                    contentColor = ObsidianBg
+                ),
+                contentPadding = PaddingValues(horizontal = 20.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Translate,
+                    contentDescription = null,
+                    modifier = Modifier.size(22.dp)
+                )
+                Spacer(modifier = Modifier.width(10.dp))
+                Text(
+                    text = "এখনই স্ক্রিন ট্রান্সলেট পরীক্ষা করুন",
+                    fontSize = 15.5.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
 
             Spacer(modifier = Modifier.height(16.dp))
         }
@@ -349,7 +306,7 @@ private fun HeaderBanner(completedCount: Int) {
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(24.dp),
         color = ObsidianSurface,
-        border = androidx.compose.foundation.BorderStroke(
+        border = BorderStroke(
             width = 1.dp,
             brush = Brush.linearGradient(
                 colors = listOf(Color(0x8000E5C0), Color(0x404DA3FF))
@@ -366,7 +323,7 @@ private fun HeaderBanner(completedCount: Int) {
                 painter = painterResource(id = R.drawable.ic_app_logo),
                 contentDescription = "Bangla Quick Assist লোগো",
                 modifier = Modifier
-                    .size(52.dp)
+                    .size(50.dp)
                     .clip(RoundedCornerShape(14.dp))
             )
             Spacer(modifier = Modifier.width(14.dp))
@@ -380,22 +337,22 @@ private fun HeaderBanner(completedCount: Int) {
                 )
                 Spacer(modifier = Modifier.height(2.dp))
                 Text(
-                    text = "iQOO OriginOS • ১-ট্যাপ বাংলা অনুবাদ ও শর্টকাট",
+                    text = "বাংলা ⇄ English • ৫× জুম • আংশিক কপি",
                     style = MaterialTheme.typography.bodySmall,
                     color = TextSecondary,
-                    maxLines = 2
+                    maxLines = 1
                 )
             }
             Spacer(modifier = Modifier.width(8.dp))
             Surface(
-                shape = RoundedCornerShape(16.dp),
-                color = if (completedCount == 5) BrandEmeraldDim else BrandCyanDim
+                shape = RoundedCornerShape(14.dp),
+                color = if (completedCount == 4) BrandEmeraldDim else BrandCyanDim
             ) {
                 Text(
-                    text = "$completedCount/5",
+                    text = "$completedCount/4",
                     style = MaterialTheme.typography.labelMedium,
-                    color = if (completedCount == 5) BrandEmerald else BrandCyan,
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                    color = if (completedCount == 4) BrandEmerald else BrandCyan,
+                    modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp)
                 )
             }
         }
@@ -427,7 +384,62 @@ private fun SectionTitle(text: String, trailing: String? = null) {
 }
 
 @Composable
-private fun SetupStepCard(
+private fun SetupStatusCard(
+    status: SetupStatus,
+    onOpenAccessibility: () -> Unit,
+    onOpenOverlay: () -> Unit,
+    onOpenAssistant: () -> Unit,
+    onOpenBattery: () -> Unit
+) {
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(1.dp, ObsidianCardBorder, RoundedCornerShape(20.dp)),
+        colors = CardDefaults.cardColors(containerColor = ObsidianCard),
+        shape = RoundedCornerShape(20.dp)
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            SetupRow(
+                icon = Icons.Rounded.AccessibilityNew,
+                title = "Accessibility Service",
+                subtitle = "স্ক্রিন রিডিং ও ১-ট্যাপ স্ক্রিনশট ক্যাপচার",
+                isDone = status.accessibilityEnabled,
+                testTag = "setup_accessibility_row",
+                onClick = onOpenAccessibility
+            )
+            HorizontalDivider(color = ObsidianCardBorder.copy(alpha = 0.7f))
+            SetupRow(
+                icon = Icons.Rounded.Layers,
+                title = "Screen Overlay Permission",
+                subtitle = "ভাসমান বিন্দু ও অনুবাদ ওভারলে দেখাতে",
+                isDone = status.overlayGranted,
+                testTag = "setup_overlay_row",
+                onClick = onOpenOverlay
+            )
+            HorizontalDivider(color = ObsidianCardBorder.copy(alpha = 0.7f))
+            SetupRow(
+                icon = Icons.Rounded.Home,
+                title = "Default Digital Assistant (ঐচ্ছিক)",
+                subtitle = "হোম বাটন চেপে ধরে অনুবাদ চালু করতে",
+                isDone = status.defaultAssistantEnabled,
+                testTag = "setup_assistant_row",
+                onClick = onOpenAssistant
+            )
+            HorizontalDivider(color = ObsidianCardBorder.copy(alpha = 0.7f))
+            SetupRow(
+                icon = Icons.Rounded.BatterySaver,
+                title = "Ignore Battery Optimizations (OriginOS)",
+                subtitle = "ব্যাকগ্রাউন্ডে অ্যাপ বন্ধ হওয়া ঠেকাতে",
+                isDone = status.batteryIgnored,
+                testTag = "setup_battery_row",
+                onClick = onOpenBattery
+            )
+        }
+    }
+}
+
+@Composable
+private fun SetupRow(
     icon: ImageVector,
     title: String,
     subtitle: String,
@@ -435,102 +447,83 @@ private fun SetupStepCard(
     testTag: String,
     onClick: () -> Unit
 ) {
-    val borderColor by animateColorAsState(
-        targetValue = if (isDone) Color(0x6610B981) else ObsidianCardBorder,
-        label = "setup_border"
+    val tint by animateColorAsState(
+        targetValue = if (isDone) BrandEmerald else BrandCyan,
+        label = "row_tint"
     )
-    val iconTint = if (isDone) BrandEmerald else BrandCyan
-    val iconBg = if (isDone) BrandEmeraldDim else BrandCyanDim
-
-    Card(
+    Row(
         modifier = Modifier
             .fillMaxWidth()
             .testTag(testTag)
-            .clip(RoundedCornerShape(18.dp))
-            .border(1.dp, borderColor, RoundedCornerShape(18.dp))
-            .clickable(onClick = onClick),
-        colors = CardDefaults.cardColors(containerColor = ObsidianCard),
-        shape = RoundedCornerShape(18.dp)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 13.dp),
+        verticalAlignment = Alignment.CenterVertically
     ) {
-        Row(
+        Box(
             modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 14.dp),
-            verticalAlignment = Alignment.CenterVertically
+                .size(40.dp)
+                .clip(RoundedCornerShape(11.dp))
+                .background(if (isDone) BrandEmeraldDim else BrandCyanDim),
+            contentAlignment = Alignment.Center
         ) {
-            Box(
-                modifier = Modifier
-                    .size(44.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(iconBg),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    imageVector = icon,
-                    contentDescription = title,
-                    tint = iconTint,
-                    modifier = Modifier.size(22.dp)
-                )
-            }
-            Spacer(modifier = Modifier.width(12.dp))
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = title,
-                    style = MaterialTheme.typography.titleMedium.copy(fontSize = 14.sp),
-                    color = TextPrimary
-                )
-                Spacer(modifier = Modifier.height(2.dp))
-                Text(
-                    text = subtitle,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = TextSecondary
-                )
-            }
-            Spacer(modifier = Modifier.width(8.dp))
-            if (isDone) {
-                Surface(
-                    shape = RoundedCornerShape(50),
-                    color = BrandEmeraldDim
+            Icon(
+                imageVector = icon,
+                contentDescription = title,
+                tint = tint,
+                modifier = Modifier.size(21.dp)
+            )
+        }
+        Spacer(modifier = Modifier.width(12.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleMedium.copy(fontSize = 13.5.sp),
+                color = TextPrimary
+            )
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = TextSecondary
+            )
+        }
+        Spacer(modifier = Modifier.width(8.dp))
+        if (isDone) {
+            Surface(shape = RoundedCornerShape(50), color = BrandEmeraldDim) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.CheckCircle,
-                            contentDescription = "চালু আছে",
-                            tint = BrandEmerald,
-                            modifier = Modifier.size(14.dp)
-                        )
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text(
-                            text = "চালু আছে",
-                            style = MaterialTheme.typography.labelMedium.copy(fontSize = 11.sp),
-                            color = BrandEmerald
-                        )
-                    }
+                    Icon(
+                        imageVector = Icons.Rounded.CheckCircle,
+                        contentDescription = "চালু আছে",
+                        tint = BrandEmerald,
+                        modifier = Modifier.size(13.dp)
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text(
+                        text = "চালু আছে",
+                        style = MaterialTheme.typography.labelMedium.copy(fontSize = 10.5.sp),
+                        color = BrandEmerald
+                    )
                 }
-            } else {
-                Surface(
-                    shape = RoundedCornerShape(50),
-                    color = BrandAmberDim
+            }
+        } else {
+            Surface(shape = RoundedCornerShape(50), color = BrandAmberDim) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = "চালু করুন",
-                            style = MaterialTheme.typography.labelMedium.copy(fontSize = 11.sp),
-                            color = BrandAmber
-                        )
-                        Icon(
-                            imageVector = Icons.Rounded.ChevronRight,
-                            contentDescription = null,
-                            tint = BrandAmber,
-                            modifier = Modifier.size(15.dp)
-                        )
-                    }
+                    Text(
+                        text = "সেট করুন",
+                        style = MaterialTheme.typography.labelMedium.copy(fontSize = 10.5.sp),
+                        color = BrandAmber
+                    )
+                    Icon(
+                        imageVector = Icons.Rounded.ChevronRight,
+                        contentDescription = null,
+                        tint = BrandAmber,
+                        modifier = Modifier.size(14.dp)
+                    )
                 }
             }
         }
@@ -538,14 +531,15 @@ private fun SetupStepCard(
 }
 
 @Composable
-private fun QuickControlsCard(
-    floatingEnabled: Boolean,
-    isListening: Boolean,
-    recognizedText: String,
-    lastFeedback: String,
-    onToggleFloating: (Boolean) -> Unit,
-    onTestTranslate: () -> Unit,
-    onStartVoiceShortcut: () -> Unit
+private fun LanguageAndDotSettingsCard(
+    defaultLang: String,
+    edgeDotEnabled: Boolean,
+    dotSizeDp: Int,
+    dotOpacity: Float,
+    onSelectLang: (String) -> Unit,
+    onToggleDot: (Boolean) -> Unit,
+    onDotSizeChange: (Int) -> Unit,
+    onDotOpacityChange: (Float) -> Unit
 ) {
     Card(
         modifier = Modifier
@@ -560,44 +554,89 @@ private fun QuickControlsCard(
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            // Segmented Default Translation Language Selector
+            Text(
+                text = "ডিফল্ট অনুবাদ ভাষা:",
+                style = MaterialTheme.typography.titleMedium.copy(fontSize = 13.5.sp),
+                color = TextPrimary
+            )
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(16.dp),
+                color = ObsidianBg,
+                border = BorderStroke(1.dp, ObsidianCardBorder)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    LanguageSegmentOption(
+                        label = "বাংলা (Bangla)",
+                        selected = defaultLang == LANG_BANGLA,
+                        activeColor = BrandCyan,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("lang_bangla_option"),
+                        onClick = { onSelectLang(LANG_BANGLA) }
+                    )
+                    LanguageSegmentOption(
+                        label = "ইংরেজি (English)",
+                        selected = defaultLang == LANG_ENGLISH,
+                        activeColor = BrandSky,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("lang_english_option"),
+                        onClick = { onSelectLang(LANG_ENGLISH) }
+                    )
+                }
+            }
+
+            HorizontalDivider(color = ObsidianCardBorder.copy(alpha = 0.7f))
+
+            // Edge Dot Toggle + Live Preview
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clickable { onToggleFloating(!floatingEnabled) }
-                    .padding(vertical = 2.dp),
+                    .clickable { onToggleDot(!edgeDotEnabled) },
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                // Live Edge Dot Preview inside subtle badge
                 Box(
                     modifier = Modifier
                         .size(40.dp)
-                        .clip(CircleShape)
-                        .background(BrandSkyDim),
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(ObsidianBg)
+                        .border(1.dp, ObsidianCardBorder, RoundedCornerShape(12.dp)),
                     contentAlignment = Alignment.Center
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.TouchApp,
-                        contentDescription = null,
-                        tint = BrandSky,
-                        modifier = Modifier.size(20.dp)
+                    Box(
+                        modifier = Modifier
+                            .size(dotSizeDp.dp)
+                            .alpha(dotOpacity)
+                            .clip(CircleShape)
+                            .background(Color(0xE67FFFE8))
+                            .border(1.2.dp, Color.White, CircleShape)
                     )
                 }
                 Spacer(modifier = Modifier.width(12.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "ভাসমান কুইক বাটন (ট্রান্সলেট + মাইক)",
+                        text = "ভাসমান ট্রান্সলেট বিন্দু চালু রাখুন",
                         style = MaterialTheme.typography.titleMedium.copy(fontSize = 14.sp),
                         color = TextPrimary
                     )
                     Text(
-                        text = "যেকোনো অ্যাপের পাশে ড্র্যাগযোগ্য ছোট বাটন রাখুন",
+                        text = "২ সেকেন্ড পরে অস্পষ্ট হয়ে কিনারায় মিশে থাকে",
                         style = MaterialTheme.typography.bodySmall,
                         color = TextSecondary
                     )
                 }
                 Switch(
-                    checked = floatingEnabled,
-                    onCheckedChange = onToggleFloating,
-                    modifier = Modifier.testTag("floating_pill_switch"),
+                    checked = edgeDotEnabled,
+                    onCheckedChange = onToggleDot,
+                    modifier = Modifier.testTag("edge_dot_switch"),
                     colors = SwitchDefaults.colors(
                         checkedThumbColor = ObsidianBg,
                         checkedTrackColor = BrandCyan,
@@ -607,183 +646,92 @@ private fun QuickControlsCard(
                 )
             }
 
-            HorizontalDivider(color = ObsidianCardBorder, thickness = 1.dp)
-
-            // Big Button 1: Screen Translate Test
-            Button(
-                onClick = onTestTranslate,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(54.dp)
-                    .testTag("test_screen_translate_button"),
-                shape = RoundedCornerShape(16.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = BrandCyan,
-                    contentColor = ObsidianBg
-                ),
-                contentPadding = PaddingValues(horizontal = 16.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Translate,
-                    contentDescription = null,
-                    modifier = Modifier.size(22.dp)
-                )
-                Spacer(modifier = Modifier.width(10.dp))
-                Text(
-                    text = "এখনই স্ক্রিন ট্রান্সলেট পরীক্ষা করুন",
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.Bold
-                )
-            }
-
-            // Big Button 2: Instant Voice Shortcut
-            Button(
-                onClick = onStartVoiceShortcut,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(54.dp)
-                    .testTag("voice_shortcut_button"),
-                shape = RoundedCornerShape(16.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = if (isListening) BrandEmerald else BrandSkyDim,
-                    contentColor = if (isListening) ObsidianBg else TextPrimary
-                ),
-                border = androidx.compose.foundation.BorderStroke(
-                    width = 1.dp,
-                    color = if (isListening) BrandEmerald else BrandSky
-                ),
-                contentPadding = PaddingValues(horizontal = 16.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Mic,
-                    contentDescription = null,
-                    modifier = Modifier.size(22.dp)
-                )
-                Spacer(modifier = Modifier.width(10.dp))
-                Text(
-                    text = if (isListening) "শুনছি... বাংলায় বলুন" else "ভয়েস শর্টকাট বলুন",
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.Bold
-                )
-            }
-
-            // Live recognized speech / feedback strip
-            if (recognizedText.isNotBlank() || lastFeedback.isNotBlank()) {
-                Surface(
+            // Slider 1: Dot Size (8dp - 24dp)
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Row(
                     modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(14.dp),
-                    color = ObsidianSurface,
-                    border = androidx.compose.foundation.BorderStroke(1.dp, ObsidianCardBorder)
+                    horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Column(
-                        modifier = Modifier.padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        if (recognizedText.isNotBlank()) {
-                            Text(
-                                text = "শোনা গেছে: \"$recognizedText\"",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = BrandCyan
-                            )
-                        }
-                        if (lastFeedback.isNotBlank()) {
-                            Text(
-                                text = lastFeedback,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = TextSecondary
-                            )
-                        }
-                    }
+                    Text(
+                        text = "বিন্দুর আকার (8dp - 24dp)",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = TextPrimary
+                    )
+                    Text(
+                        text = "${dotSizeDp}dp",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = BrandCyan
+                    )
                 }
+                Slider(
+                    value = dotSizeDp.toFloat(),
+                    onValueChange = { onDotSizeChange(it.roundToInt()) },
+                    valueRange = 8f..24f,
+                    modifier = Modifier.testTag("dot_size_slider"),
+                    colors = SliderDefaults.colors(
+                        thumbColor = BrandCyan,
+                        activeTrackColor = BrandCyan,
+                        inactiveTrackColor = ObsidianBg
+                    )
+                )
+            }
+
+            // Slider 2: Dot Opacity (20% - 90%)
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = "বিন্দুর উজ্জ্বলতা / স্বচ্ছতা (20% - 90%)",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = TextPrimary
+                    )
+                    Text(
+                        text = "${(dotOpacity * 100f).roundToInt()}%",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = BrandSky
+                    )
+                }
+                Slider(
+                    value = dotOpacity,
+                    onValueChange = { onDotOpacityChange(it) },
+                    valueRange = 0.20f..0.90f,
+                    modifier = Modifier.testTag("dot_opacity_slider"),
+                    colors = SliderDefaults.colors(
+                        thumbColor = BrandSky,
+                        activeTrackColor = BrandSky,
+                        inactiveTrackColor = ObsidianBg
+                    )
+                )
             }
         }
     }
 }
 
 @Composable
-private fun VoiceCommandsReferenceCard() {
-    Card(
-        modifier = Modifier
-            .fillMaxWidth()
-            .border(1.dp, ObsidianCardBorder, RoundedCornerShape(20.dp)),
-        colors = CardDefaults.cardColors(containerColor = ObsidianCard),
-        shape = RoundedCornerShape(20.dp)
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            CommandRow(
-                icon = Icons.Rounded.TouchApp,
-                command = "ইউটিউব / টেলিগ্রাম / হোয়াটসঅ্যাপ খোলো",
-                result = "ইনস্ট্যান্ট অ্যাপ চালু হবে"
-            )
-            HorizontalDivider(color = ObsidianCardBorder.copy(alpha = 0.6f))
-            CommandRow(
-                icon = Icons.Rounded.FlashlightOn,
-                command = "লাইট জ্বালাও • লাইট বন্ধ করো",
-                result = "ফ্ল্যাশলাইট অন / অফ"
-            )
-            HorizontalDivider(color = ObsidianCardBorder.copy(alpha = 0.6f))
-            CommandRow(
-                icon = Icons.Rounded.Screenshot,
-                command = "স্ক্রিনশট দাও / স্ক্রিনশট নাও",
-                result = "গ্যালারিতে স্ক্রিনশট সেভ"
-            )
-            HorizontalDivider(color = ObsidianCardBorder.copy(alpha = 0.6f))
-            CommandRow(
-                icon = Icons.Rounded.Translate,
-                command = "ট্রান্সলেট করো • বাংলা করো",
-                result = "পুরো স্ক্রিন বাংলা অনুবাদ"
-            )
-            HorizontalDivider(color = ObsidianCardBorder.copy(alpha = 0.6f))
-            CommandRow(
-                icon = Icons.Rounded.Call,
-                command = "কল ধরো / রিসিভ করো • কল কাটো",
-                result = "কল এলে হ্যান্ডস-ফ্রি রিসিভ / কাট"
-            )
-            HorizontalDivider(color = ObsidianCardBorder.copy(alpha = 0.6f))
-            CommandRow(
-                icon = Icons.Rounded.PhoneInTalk,
-                command = "\"রহিমকে কল করো\" / \"০১৭... নম্বরে কল করো\"",
-                result = "সরাসরি আউটগোয়িং কল ডায়াল"
-            )
-        }
-    }
-}
-
-@Composable
-private fun CommandRow(
-    icon: ImageVector,
-    command: String,
-    result: String
+private fun LanguageSegmentOption(
+    label: String,
+    selected: Boolean,
+    activeColor: Color,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
 ) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically
+    Surface(
+        modifier = modifier
+            .height(48.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(onClick = onClick),
+        shape = RoundedCornerShape(12.dp),
+        color = if (selected) activeColor else Color.Transparent
     ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = null,
-            tint = BrandCyan,
-            modifier = Modifier.size(18.dp)
-        )
-        Spacer(modifier = Modifier.width(10.dp))
-        Column(modifier = Modifier.weight(1f)) {
+        Box(contentAlignment = Alignment.Center) {
             Text(
-                text = command,
-                style = MaterialTheme.typography.bodyMedium.copy(
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Medium
-                ),
-                color = TextPrimary
-            )
-            Text(
-                text = result,
-                style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.5.sp),
-                color = TextMuted
+                text = label,
+                fontSize = 13.5.sp,
+                fontWeight = FontWeight.Bold,
+                color = if (selected) ObsidianBg else TextSecondary,
+                maxLines = 1
             )
         }
     }

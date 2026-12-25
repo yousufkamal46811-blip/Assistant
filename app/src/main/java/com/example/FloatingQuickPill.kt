@@ -4,204 +4,238 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Color
 import android.graphics.PixelFormat
-import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
-import android.util.TypedValue
+import android.os.Handler
+import android.os.Looper
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
-import android.widget.ImageView
-import android.widget.LinearLayout
-import android.widget.TextView
+import android.widget.FrameLayout
 import kotlin.math.abs
+import kotlin.math.max
 
 class FloatingQuickPill(
     private val context: Context,
-    private val onTranslateClick: () -> Unit,
-    private val onMicClick: () -> Unit
+    private val onTranslateClick: () -> Unit
 ) {
     private val windowManager =
         context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val density = context.resources.displayMetrics.density
-    private var pillView: LinearLayout? = null
+
+    private var hitBox: FrameLayout? = null
+    private var dotView: View? = null
     private var layoutParams: WindowManager.LayoutParams? = null
+    private var isOnRightEdge = true
+
+    private val idleFadeRunnable = Runnable { fadeToIdle() }
 
     private fun dp(value: Int): Int = (value * density).toInt()
     private fun dpF(value: Float): Float = value * density
 
     @SuppressLint("ClickableViewAccessibility")
     fun show() {
-        if (pillView != null) return
+        if (hitBox != null) {
+            applyAppearance(revealBriefly = false)
+            return
+        }
 
         val screenW = context.resources.displayMetrics.widthPixels
         val screenH = context.resources.displayMetrics.heightPixels
-        val onRight = PrefsHelper.isPillOnRight(context)
+        isOnRightEdge = PrefsHelper.isPillOnRight(context)
         val yRatio = PrefsHelper.getPillYRatio(context)
 
-        val container = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(dp(4), dp(6), dp(4), dp(6))
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#E610192D"))
-                cornerRadius = dpF(24f)
-                setStroke(dp(1), Color.parseColor("#AA00E5C0"))
-            }
-            elevation = dpF(10f)
+        val dotSizeDp = PrefsHelper.getDotSizeDp(context)
+        val hitSizeDp = max(dotSizeDp + 10, 24)
+
+        val container = FrameLayout(context).apply {
+            clipChildren = false
+            clipToPadding = false
+            contentDescription = "স্ক্রিন ট্রান্সলেট বিন্দু"
         }
 
-        // Top action: 1-tap Screen Translate
-        val translateBtn = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
-            minimumWidth = dp(48)
-            minimumHeight = dp(48)
-            setPadding(dp(6), dp(6), dp(6), dp(6))
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#FF0A3D3A"))
-                cornerRadius = dpF(18f)
-            }
+        val circle = View(context).apply {
+            background = createDotDrawable()
+            layoutParams = FrameLayout.LayoutParams(
+                dp(dotSizeDp),
+                dp(dotSizeDp),
+                Gravity.CENTER
+            )
         }
-        val trIcon = ImageView(context).apply {
-            setImageResource(R.drawable.ic_translate)
-            setColorFilter(Color.parseColor("#FF00E5C0"))
-            layoutParams = LinearLayout.LayoutParams(dp(18), dp(18))
-            contentDescription = "অনুবাদ"
-        }
-        val trLabel = TextView(context).apply {
-            text = "অ অনুবাদ"
-            setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9f)
-            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-            setPadding(0, dp(2), 0, 0)
-        }
-        translateBtn.addView(trIcon)
-        translateBtn.addView(trLabel)
-        container.addView(translateBtn)
-
-        val divider = View(context).apply {
-            setBackgroundColor(Color.parseColor("#44FFFFFF"))
-            layoutParams = LinearLayout.LayoutParams(dp(26), dp(1)).apply {
-                topMargin = dp(5)
-                bottomMargin = dp(5)
-            }
-        }
-        container.addView(divider)
-
-        // Bottom action: 1-tap Voice Shortcut
-        val micBtn = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
-            minimumWidth = dp(48)
-            minimumHeight = dp(48)
-            setPadding(dp(6), dp(6), dp(6), dp(6))
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#FF102A49"))
-                cornerRadius = dpF(18f)
-            }
-        }
-        val micIcon = ImageView(context).apply {
-            setImageResource(R.drawable.ic_mic)
-            setColorFilter(Color.parseColor("#FF4DA3FF"))
-            layoutParams = LinearLayout.LayoutParams(dp(20), dp(20))
-            contentDescription = "ভয়েস কমান্ড"
-        }
-        micBtn.addView(micIcon)
-        container.addView(micBtn)
+        dotView = circle
+        container.addView(circle)
 
         val params = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.WRAP_CONTENT,
+            dp(hitSizeDp),
+            dp(hitSizeDp),
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = if (onRight) screenW - dp(62) else dp(4)
-            y = (screenH * yRatio).toInt()
+            x = if (isOnRightEdge) screenW - dp(hitSizeDp) else 0
+            y = (screenH * yRatio).toInt().coerceIn(dp(40), screenH - dp(hitSizeDp + 60))
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 layoutInDisplayCutoutMode =
                     WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
             }
         }
 
-        // Attach shared drag + tap handler on buttons
         var startRawX = 0f
         var startRawY = 0f
         var startX = 0
         var startY = 0
         var isDragging = false
 
-        val makeTouchListener = { onTap: () -> Unit ->
-            View.OnTouchListener { _, event ->
-                when (event.action) {
-                    MotionEvent.ACTION_DOWN -> {
-                        startRawX = event.rawX
-                        startRawY = event.rawY
-                        startX = params.x
-                        startY = params.y
-                        isDragging = false
-                        true
-                    }
-                    MotionEvent.ACTION_MOVE -> {
-                        val dx = (event.rawX - startRawX).toInt()
-                        val dy = (event.rawY - startRawY).toInt()
-                        if (abs(dx) > dp(8) || abs(dy) > dp(8)) {
-                            isDragging = true
-                        }
-                        if (isDragging) {
-                            params.x = (startX + dx).coerceIn(0, screenW - dp(56))
-                            params.y = (startY + dy).coerceIn(dp(40), screenH - dp(150))
-                            try {
-                                windowManager.updateViewLayout(container, params)
-                            } catch (_: Exception) {
-                            }
-                        }
-                        true
-                    }
-                    MotionEvent.ACTION_UP -> {
-                        if (isDragging) {
-                            val centerX = params.x + container.width / 2
-                            val snapRight = centerX >= screenW / 2
-                            params.x = if (snapRight) screenW - dp(62) else dp(4)
-                            try {
-                                windowManager.updateViewLayout(container, params)
-                            } catch (_: Exception) {
-                            }
-                            PrefsHelper.savePillPosition(
-                                context,
-                                params.y.toFloat() / screenH.coerceAtLeast(1),
-                                snapRight
-                            )
-                        } else {
-                            onTap()
-                        }
-                        true
-                    }
-                    else -> false
+        container.setOnTouchListener { _, event ->
+            val currentScreenW = context.resources.displayMetrics.widthPixels
+            val currentScreenH = context.resources.displayMetrics.heightPixels
+            val currentHitW = params.width
+
+            when (event.action) {
+                MotionEvent.ACTION_DOWN -> {
+                    mainHandler.removeCallbacks(idleFadeRunnable)
+                    dotView?.animate()?.cancel()
+                    dotView?.animate()
+                        ?.alpha(0.95f)
+                        ?.translationX(0f)
+                        ?.setDuration(120L)
+                        ?.start()
+                    startRawX = event.rawX
+                    startRawY = event.rawY
+                    startX = params.x
+                    startY = params.y
+                    isDragging = false
+                    true
                 }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = (event.rawX - startRawX).toInt()
+                    val dy = (event.rawY - startRawY).toInt()
+                    if (abs(dx) > dp(6) || abs(dy) > dp(6)) {
+                        isDragging = true
+                    }
+                    if (isDragging) {
+                        params.x = (startX + dx).coerceIn(0, max(0, currentScreenW - currentHitW))
+                        params.y = (startY + dy).coerceIn(dp(36), max(dp(36), currentScreenH - currentHitW - dp(48)))
+                        try {
+                            windowManager.updateViewLayout(container, params)
+                        } catch (_: Exception) {
+                        }
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    if (isDragging) {
+                        val centerX = params.x + currentHitW / 2
+                        isOnRightEdge = centerX >= currentScreenW / 2
+                        params.x = if (isOnRightEdge) max(0, currentScreenW - currentHitW) else 0
+                        try {
+                            windowManager.updateViewLayout(container, params)
+                        } catch (_: Exception) {
+                        }
+                        PrefsHelper.savePillPosition(
+                            context,
+                            params.y.toFloat() / currentScreenH.coerceAtLeast(1),
+                            isOnRightEdge
+                        )
+                        scheduleIdleFade()
+                    } else if (event.action == MotionEvent.ACTION_UP) {
+                        onTranslateClick()
+                    } else {
+                        scheduleIdleFade()
+                    }
+                    true
+                }
+                else -> false
             }
         }
 
-        translateBtn.setOnTouchListener(makeTouchListener(onTranslateClick))
-        micBtn.setOnTouchListener(makeTouchListener(onMicClick))
-
-        pillView = container
+        hitBox = container
         layoutParams = params
         try {
             windowManager.addView(container, params)
+            scheduleIdleFade()
         } catch (_: Exception) {
-            pillView = null
+            hitBox = null
+            dotView = null
             layoutParams = null
         }
     }
 
+    fun applyAppearance(revealBriefly: Boolean) {
+        val container = hitBox ?: return
+        val circle = dotView ?: return
+        val params = layoutParams ?: return
+
+        val dotSizeDp = PrefsHelper.getDotSizeDp(context)
+        val hitSizeDp = max(dotSizeDp + 10, 24)
+        val idleOpacity = PrefsHelper.getDotOpacity(context)
+
+        val screenW = context.resources.displayMetrics.widthPixels
+        params.width = dp(hitSizeDp)
+        params.height = dp(hitSizeDp)
+        params.x = if (isOnRightEdge) max(0, screenW - params.width) else 0
+
+        circle.background = createDotDrawable()
+        circle.layoutParams = FrameLayout.LayoutParams(
+            dp(dotSizeDp),
+            dp(dotSizeDp),
+            Gravity.CENTER
+        )
+
+        try {
+            windowManager.updateViewLayout(container, params)
+        } catch (_: Exception) {
+        }
+
+        mainHandler.removeCallbacks(idleFadeRunnable)
+        circle.animate().cancel()
+        if (revealBriefly) {
+            circle.alpha = max(idleOpacity, 0.72f)
+            circle.translationX = 0f
+            scheduleIdleFade()
+        } else {
+            circle.alpha = idleOpacity
+            circle.translationX = getTuckOffsetPx()
+        }
+    }
+
+    private fun scheduleIdleFade() {
+        mainHandler.removeCallbacks(idleFadeRunnable)
+        mainHandler.postDelayed(idleFadeRunnable, 2000L)
+    }
+
+    private fun fadeToIdle() {
+        val circle = dotView ?: return
+        val targetAlpha = PrefsHelper.getDotOpacity(context)
+        circle.animate().cancel()
+        circle.animate()
+            .alpha(targetAlpha)
+            .translationX(getTuckOffsetPx())
+            .setDuration(260L)
+            .start()
+    }
+
+    private fun getTuckOffsetPx(): Float {
+        // Tuck 3dp subtly toward the anchored edge when idle
+        return if (isOnRightEdge) dpF(3f) else -dpF(3f)
+    }
+
+    private fun createDotDrawable(): GradientDrawable = GradientDrawable().apply {
+        shape = GradientDrawable.OVAL
+        setColor(Color.parseColor("#E67FFFE8"))
+        setStroke(dpF(1.2f).toInt().coerceAtLeast(1), Color.parseColor("#F0FFFFFF"))
+    }
+
     fun hide() {
-        val view = pillView ?: return
-        pillView = null
+        mainHandler.removeCallbacks(idleFadeRunnable)
+        dotView?.animate()?.cancel()
+        val view = hitBox ?: return
+        hitBox = null
+        dotView = null
         layoutParams = null
         try {
             windowManager.removeView(view)

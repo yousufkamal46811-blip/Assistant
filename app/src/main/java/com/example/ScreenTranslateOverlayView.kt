@@ -52,15 +52,14 @@ class ScreenTranslateOverlayView(
     private var zoomLabelView: TextView? = null
     private var multiToggleBtn: TextView? = null
     private var multiConfirmChip: TextView? = null
+    private var bottomDockView: LinearLayout? = null
 
-    // Top 3-way segmented tabs
-    private var topTabBn: TextView? = null
-    private var topTabEn: TextView? = null
-    private var topTabOrig: TextView? = null
+    private var langTabBn: TextView? = null
+    private var langTabEn: TextView? = null
+    private var langTabOrig: TextView? = null
 
     // Partial Copy Bottom Sheet
     private var sheetBackdrop: FrameLayout? = null
-    private var sheetContainer: LinearLayout? = null
     private var sheetTabBn: TextView? = null
     private var sheetTabEn: TextView? = null
     private var sheetTabOrig: TextView? = null
@@ -73,15 +72,12 @@ class ScreenTranslateOverlayView(
     private var currentDisplayMode: String = initialTargetLang
     private var languageSwitchJob: Job? = null
 
-    // Popup state
     private var popupBlocks: List<DetectedTextBlock> = emptyList()
     private var popupMode: String = initialTargetLang
     private var popupFontSp: Float = 20f
     private var popupJob: Job? = null
     private var currentPopupText: String = ""
     private var currentSelectedSubstring: String = ""
-    private var topStackView: LinearLayout? = null
-    private var bottomWrapperView: LinearLayout? = null
     private var chromeVisible = true
     private var dismissed = false
 
@@ -106,22 +102,14 @@ class ScreenTranslateOverlayView(
         container.requestFocus()
         container.setBackgroundColor(Color.BLACK)
 
-        // 1. Zoomable 5x Canvas (seamless local fills + sharp vector text + multi-line selection)
+        // 1. Google-Lens Two-Pass 5x Zoomable Canvas (zero full-width top slab!)
         val canvas = ZoomableTranslateCanvasView(
             context = context,
             screenshot = screenshot,
-            onSingleBlockTap = { block ->
-                openPartialSheet(listOf(block))
-            },
-            onEmptySpaceTap = {
-                setChromeVisible(!chromeVisible)
-            },
-            onMultiSelectionChanged = { count ->
-                updateMultiConfirmChip(count)
-            },
-            onZoomChanged = { scale ->
-                updateZoomLabel(scale)
-            }
+            onSingleBlockTap = { block -> openPartialSheet(listOf(block)) },
+            onEmptySpaceTap = { setChromeVisible(!chromeVisible) },
+            onMultiSelectionChanged = { count -> updateMultiConfirmChip(count) },
+            onZoomChanged = { scale -> updateZoomLabel(scale) }
         ).apply {
             setDisplayMode(currentDisplayMode)
             startGlow()
@@ -133,43 +121,8 @@ class ScreenTranslateOverlayView(
         zoomCanvas = canvas
         container.addView(canvas)
 
-        // 2. Top Floating 3-Way Language Switcher Pill + Status Badge (compact & translucent)
-        val topStack = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
-            layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.TOP
-            ).apply {
-                topMargin = getStatusBarHeight() + dp(6)
-            }
-        }
-        topStackView = topStack
-        topStack.addView(buildTopLanguageSwitcher())
-        val badge = TextView(context).apply {
-            text = if (currentDisplayMode == LANG_ENGLISH) "Scanning screen..." else "স্ক্রিন স্ক্যান করা হচ্ছে..."
-            setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-            setPadding(dp(12), dp(5), dp(12), dp(5))
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#C80E172E"))
-                cornerRadius = dpF(14f)
-            }
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                topMargin = dp(6)
-            }
-        }
-        statusBadge = badge
-        topStack.addView(badge)
-        container.addView(topStack)
-
-        // 3. Bottom wrapper: Multi-select confirm chip + Compact Control Bar
-        val bottomWrapper = LinearLayout(context).apply {
+        // 2. Compact Bottom Dock ONLY (status toast + compact [বাংলা | English | মূল] pill + zoom/copy bar)
+        val bottomDock = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
             val navH = getNavigationBarHeight()
@@ -180,27 +133,49 @@ class ScreenTranslateOverlayView(
                 Gravity.BOTTOM
             )
         }
-        bottomWrapperView = bottomWrapper
+        bottomDockView = bottomDock
+
+        // Small transient status pill (auto-hides once translation finishes)
+        val badge = TextView(context).apply {
+            text = if (currentDisplayMode == LANG_ENGLISH) "Scanning screen..." else "স্ক্রিন স্ক্যান করা হচ্ছে..."
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            setPadding(dp(12), dp(5), dp(12), dp(5))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#E00B1326"))
+                cornerRadius = dpF(14f)
+            }
+            elevation = dpF(6f)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = dp(6)
+            }
+        }
+        statusBadge = badge
+        bottomDock.addView(badge)
 
         val confirmChip = TextView(context).apply {
             visibility = View.GONE
             text = "অংশ বেছে নিন"
             setTextColor(Color.parseColor("#FF070C18"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             gravity = Gravity.CENTER
-            minimumHeight = dp(44)
-            setPadding(dp(20), dp(10), dp(20), dp(10))
+            minimumHeight = dp(40)
+            setPadding(dp(18), dp(8), dp(18), dp(8))
             background = GradientDrawable().apply {
                 setColor(Color.parseColor("#FFF59E0B"))
-                cornerRadius = dpF(22f)
+                cornerRadius = dpF(20f)
             }
             elevation = dpF(10f)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply {
-                bottomMargin = dp(8)
+                bottomMargin = dp(6)
             }
             setOnClickListener {
                 val selected = zoomCanvas?.getSelectedMultiBlocks().orEmpty()
@@ -210,12 +185,17 @@ class ScreenTranslateOverlayView(
             }
         }
         multiConfirmChip = confirmChip
-        bottomWrapper.addView(confirmChip)
+        bottomDock.addView(confirmChip)
 
-        bottomWrapper.addView(buildCompactBottomBar())
-        container.addView(bottomWrapper)
+        // Compact wrap_content [ বাংলা | English | মূল ] pill (height 34dp, 88% translucent)
+        bottomDock.addView(buildCompactLanguagePill())
 
-        // 4. Infinix-style Partial Copy Bottom Sheet (overlaid when a box is tapped)
+        // Compact Bottom Zoom & Copy Toolbar
+        bottomDock.addView(buildCompactBottomBar())
+
+        container.addView(bottomDock)
+
+        // 3. Infinix-Style Partial Copy Bottom Sheet
         val sheetOverlay = buildPartialCopySheet()
         sheetOverlay.visibility = View.GONE
         sheetBackdrop = sheetOverlay
@@ -240,7 +220,7 @@ class ScreenTranslateOverlayView(
         rootView = container
         try {
             windowManager.addView(container, params)
-            updateTopTabStyles()
+            updateLangTabStyles()
             updateZoomLabel(1.0f)
         } catch (_: Exception) {
             rootView = null
@@ -248,26 +228,32 @@ class ScreenTranslateOverlayView(
         }
     }
 
-    private fun buildTopLanguageSwitcher(): LinearLayout {
+    private fun buildCompactLanguagePill(): LinearLayout {
         val pill = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(3), dp(3), dp(3), dp(3))
+            setPadding(dp(3), dp(2), dp(3), dp(2))
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#BF0B1326"))
-                cornerRadius = dpF(22f)
-                setStroke(dp(1), Color.parseColor("#40FFFFFF"))
+                setColor(Color.parseColor("#E00B1326")) // ~88% translucent dark
+                cornerRadius = dpF(18f)
+                setStroke(dp(1), Color.parseColor("#33FFFFFF"))
             }
-            elevation = dpF(8f)
+            elevation = dpF(10f)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                dp(34)
+            ).apply {
+                bottomMargin = dp(6)
+            }
         }
 
-        val tabBn = createTopTab("বাংলা") { switchScreenLanguage(LANG_BANGLA) }
-        val tabEn = createTopTab("English") { switchScreenLanguage(LANG_ENGLISH) }
-        val tabOrig = createTopTab("মূল") { switchScreenLanguage(LANG_ORIGINAL) }
+        val tabBn = createPillTab("বাংলা") { switchScreenLanguage(LANG_BANGLA) }
+        val tabEn = createPillTab("English") { switchScreenLanguage(LANG_ENGLISH) }
+        val tabOrig = createPillTab("মূল") { switchScreenLanguage(LANG_ORIGINAL) }
 
-        topTabBn = tabBn
-        topTabEn = tabEn
-        topTabOrig = tabOrig
+        langTabBn = tabBn
+        langTabEn = tabEn
+        langTabOrig = tabOrig
 
         pill.addView(tabBn)
         pill.addView(tabEn)
@@ -275,21 +261,23 @@ class ScreenTranslateOverlayView(
         return pill
     }
 
-    private fun createTopTab(label: String, onClick: () -> Unit): TextView = TextView(context).apply {
+    private fun createPillTab(label: String, onClick: () -> Unit): TextView = TextView(context).apply {
         text = label
         gravity = Gravity.CENTER
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
         typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-        minimumWidth = dp(58)
-        minimumHeight = dp(34)
-        setPadding(dp(12), dp(6), dp(12), dp(6))
+        setPadding(dp(14), dp(4), dp(14), dp(4))
+        layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.MATCH_PARENT
+        )
         setOnClickListener { onClick() }
     }
 
-    private fun updateTopTabStyles() {
-        applySegmentStyle(topTabBn, currentDisplayMode == LANG_BANGLA, "#FF00E5C0", "#FF070C18")
-        applySegmentStyle(topTabEn, currentDisplayMode == LANG_ENGLISH, "#FF4DA3FF", "#FF070C18")
-        applySegmentStyle(topTabOrig, currentDisplayMode == LANG_ORIGINAL, "#FFCBD5E1", "#FF070C18")
+    private fun updateLangTabStyles() {
+        applySegmentStyle(langTabBn, currentDisplayMode == LANG_BANGLA, "#FF00E5C0", "#FF070C18")
+        applySegmentStyle(langTabEn, currentDisplayMode == LANG_ENGLISH, "#FF4DA3FF", "#FF070C18")
+        applySegmentStyle(langTabOrig, currentDisplayMode == LANG_ORIGINAL, "#FFCBD5E1", "#FF070C18")
     }
 
     private fun applySegmentStyle(
@@ -305,7 +293,7 @@ class ScreenTranslateOverlayView(
         tab.background = if (selected) {
             GradientDrawable().apply {
                 setColor(Color.parseColor(activeBgHex))
-                cornerRadius = dpF(20f)
+                cornerRadius = dpF(15f)
             }
         } else {
             null
@@ -318,18 +306,17 @@ class ScreenTranslateOverlayView(
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(3), dp(3), dp(3), dp(3))
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#BF0B1326"))
+                setColor(Color.parseColor("#E00B1326"))
                 cornerRadius = dpF(22f)
-                setStroke(dp(1), Color.parseColor("#40FFFFFF"))
+                setStroke(dp(1), Color.parseColor("#33FFFFFF"))
             }
-            elevation = dpF(8f)
+            elevation = dpF(10f)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             )
         }
 
-        // [ - ] [ 100% ] [ + ]
         val zoomOut = createCompactBarBtn("−", "#FF1A2540", weight = 0.72f) {
             zoomCanvas?.zoomOut()
         }
@@ -394,13 +381,13 @@ class ScreenTranslateOverlayView(
         setTextColor(Color.WHITE)
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
         typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-        minimumHeight = dp(44)
+        minimumHeight = dp(42)
         maxLines = 1
         ellipsize = TextUtils.TruncateAt.END
-        setPadding(dp(4), dp(8), dp(4), dp(8))
+        setPadding(dp(4), dp(7), dp(4), dp(7))
         background = GradientDrawable().apply {
             setColor(Color.parseColor(bgHex))
-            cornerRadius = dpF(18f)
+            cornerRadius = dpF(17f)
         }
         layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, weight)
             .apply {
@@ -414,7 +401,7 @@ class ScreenTranslateOverlayView(
         zoomCanvas?.setMultiSelectMode(enabled)
         multiToggleBtn?.background = GradientDrawable().apply {
             setColor(Color.parseColor(if (enabled) "#FFF59E0B" else "#FF1A2540"))
-            cornerRadius = dpF(18f)
+            cornerRadius = dpF(17f)
         }
         multiToggleBtn?.setTextColor(
             if (enabled) Color.parseColor("#FF070C18") else Color.WHITE
@@ -422,14 +409,15 @@ class ScreenTranslateOverlayView(
         if (!enabled) {
             multiConfirmChip?.visibility = View.GONE
         } else {
-            showStatusMessage("কপি করতে ২ বা ততোধিক লাইনে ট্যাপ করুন", autoHideMs = 2600L)
+            showStatusMessage("কপি করতে ২ বা ততোধিক লাইনে ট্যাপ করুন", autoHideMs = 2400L)
         }
     }
 
     private fun updateMultiConfirmChip(count: Int) {
         val chip = multiConfirmChip ?: return
         if (count > 0 && zoomCanvas?.isMultiSelectMode() == true) {
-            val countStr = if (currentDisplayMode == LANG_ENGLISH) "$count" else toBanglaDigits(count.toString())
+            val countStr =
+                if (currentDisplayMode == LANG_ENGLISH) "$count" else toBanglaDigits(count.toString())
             chip.text = if (currentDisplayMode == LANG_ENGLISH) {
                 "Select Phrase ($countStr)"
             } else {
@@ -443,18 +431,13 @@ class ScreenTranslateOverlayView(
 
     private fun setChromeVisible(visible: Boolean) {
         chromeVisible = visible
-        val top = topStackView
-        val bottom = bottomWrapperView
+        val dock = bottomDockView ?: return
         if (visible) {
-            top?.visibility = View.VISIBLE
-            bottom?.visibility = View.VISIBLE
-            top?.animate()?.alpha(1f)?.translationY(0f)?.setDuration(180L)?.start()
-            bottom?.animate()?.alpha(1f)?.translationY(0f)?.setDuration(180L)?.start()
+            dock.visibility = View.VISIBLE
+            dock.animate().alpha(1f).translationY(0f).setDuration(180L).start()
         } else {
-            top?.animate()?.alpha(0f)?.translationY(-dpF(20f))?.setDuration(180L)
-                ?.withEndAction { if (!chromeVisible) top.visibility = View.GONE }?.start()
-            bottom?.animate()?.alpha(0f)?.translationY(dpF(20f))?.setDuration(180L)
-                ?.withEndAction { if (!chromeVisible) bottom.visibility = View.GONE }?.start()
+            dock.animate().alpha(0f).translationY(dpF(24f)).setDuration(180L)
+                .withEndAction { if (!chromeVisible) dock.visibility = View.GONE }.start()
         }
     }
 
@@ -480,10 +463,10 @@ class ScreenTranslateOverlayView(
             if (currentDisplayMode == lang) {
                 zoomCanvas?.setDisplayMode(lang)
                 val msg = when (lang) {
-                    LANG_ENGLISH -> "English ready • Pinch to zoom • Tap to select"
-                    else -> "বাংলা অনুবাদ প্রস্তুত • জুম বা ট্যাপ করে কপি করুন"
+                    LANG_ENGLISH -> "English ready"
+                    else -> "বাংলা অনুবাদ প্রস্তুত"
                 }
-                showStatusMessage(msg, autoHideMs = 2200L)
+                showStatusMessage(msg, autoHideMs = 1500L)
             }
         }
     }
@@ -497,7 +480,7 @@ class ScreenTranslateOverlayView(
             if (autoHideMs > 0L) {
                 mainHandler.postDelayed({
                     if (!dismissed && badge.text == message) {
-                        badge.animate().alpha(0f).setDuration(250L).withEndAction {
+                        badge.animate().alpha(0f).setDuration(240L).withEndAction {
                             badge.visibility = View.GONE
                         }.start()
                     }
@@ -512,14 +495,13 @@ class ScreenTranslateOverlayView(
         }
         languageSwitchJob?.cancel()
         currentDisplayMode = targetLang
-        updateTopTabStyles()
+        updateLangTabStyles()
         updateZoomLabel(zoomCanvas?.getCurrentScale() ?: 1.0f)
 
-        // Preserve zoom & pan strictly — only swap display mode on the canvas!
         if (targetLang == LANG_ORIGINAL) {
             zoomCanvas?.stopGlow()
             zoomCanvas?.setDisplayMode(LANG_ORIGINAL)
-            showStatusMessage("Original screenshot", autoHideMs = 1200L)
+            showStatusMessage("মূল স্ক্রিন", autoHideMs = 1000L)
             return
         }
 
@@ -528,9 +510,7 @@ class ScreenTranslateOverlayView(
             return
         }
 
-        val needsNetwork = GoogleTranslateClient.needsNetworkForAny(blocks, targetLang)
-        if (!needsNetwork) {
-            // Instant 0ms toggle from cache!
+        if (!GoogleTranslateClient.needsNetworkForAny(blocks, targetLang)) {
             zoomCanvas?.stopGlow()
             zoomCanvas?.setDisplayMode(targetLang)
             return
@@ -583,9 +563,7 @@ class ScreenTranslateOverlayView(
                 Gravity.BOTTOM
             )
         }
-        sheetContainer = sheet
 
-        // Drag indicator bar
         val grab = View(context).apply {
             background = GradientDrawable().apply {
                 setColor(Color.parseColor("#5594A3B8"))
@@ -598,7 +576,6 @@ class ScreenTranslateOverlayView(
         }
         sheet.addView(grab)
 
-        // Row 1: Per-line Language Tabs + A- / A+ + Select All
         val topControlRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -655,7 +632,6 @@ class ScreenTranslateOverlayView(
         sheetStatusLine = statusLine
         sheet.addView(statusLine)
 
-        // Crash-free PartialTextSelectorView inside capped ScrollView
         val selectorBox = FrameLayout(context).apply {
             background = GradientDrawable().apply {
                 setColor(Color.parseColor("#FF080F20"))
@@ -688,7 +664,6 @@ class ScreenTranslateOverlayView(
         selectorBox.addView(scroll)
         sheet.addView(selectorBox)
 
-        // 1-Tap Word Chips Row
         val chipsScroll = HorizontalScrollView(context).apply {
             isHorizontalScrollBarEnabled = false
             layoutParams = LinearLayout.LayoutParams(
@@ -706,7 +681,6 @@ class ScreenTranslateOverlayView(
         chipsScroll.addView(chipsLinear)
         sheet.addView(chipsScroll)
 
-        // Bottom Copy Action Row
         val actionRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -831,9 +805,7 @@ class ScreenTranslateOverlayView(
             return
         }
 
-        // Check if every popup block already has a cached translation
-        val needsNet = GoogleTranslateClient.needsNetworkForAny(popupBlocks, targetLang)
-        if (!needsNet) {
+        if (!GoogleTranslateClient.needsNetworkForAny(popupBlocks, targetLang)) {
             val text = popupBlocks.joinToString("\n") { it.textFor(targetLang) }
             val hint = if (targetLang == LANG_ENGLISH) {
                 "English — Drag handles or tap a word chip"
@@ -860,7 +832,6 @@ class ScreenTranslateOverlayView(
                     "বাংলা প্রস্তুত — হ্যান্ডেল টেনে বা শব্দে ট্যাপ করে কপি করুন"
                 }
                 applyPopupText(translated, hint)
-                // Also refresh main canvas cache silently if user switches later
                 zoomCanvas?.invalidate()
             }
         }
@@ -878,9 +849,7 @@ class ScreenTranslateOverlayView(
         row.removeAllViews()
         if (text.isBlank()) return
 
-        // Extract clickable words/numbers keeping their exact index spans in text
-        val tokenRegex = Regex("\\S+")
-        val matches = tokenRegex.findAll(text).take(40).toList()
+        val matches = Regex("\\S+").findAll(text).take(40).toList()
         for (match in matches) {
             val word = match.value
             val start = match.range.first
@@ -952,15 +921,14 @@ class ScreenTranslateOverlayView(
             rootView = null
             zoomCanvas = null
             sheetBackdrop = null
+            for (block in blocks) {
+                block.visualStyle.recyclePatches()
+            }
+            blocks = emptyList()
             if (!screenshot.isRecycled) {
                 screenshot.recycle()
             }
         }
-    }
-
-    private fun getStatusBarHeight(): Int {
-        val resId = context.resources.getIdentifier("status_bar_height", "dimen", "android")
-        return if (resId > 0) context.resources.getDimensionPixelSize(resId) else dp(28)
     }
 
     private fun getNavigationBarHeight(): Int {

@@ -8,94 +8,306 @@ import kotlin.math.max
 import kotlin.math.min
 
 /**
- * Samples local background slices and high-contrast ink colors from the captured screenshot
- * so translated text blends seamlessly into native chat bubbles, gradients, and page themes.
+ * Exact Google-Lens-style per-line background inpainting, logo-safe glyph band isolation,
+ * and high-contrast original ink sampling.
  */
 object InPlaceBackgroundSampler {
-    const val SLICE_HEIGHT_PX = 7
-    private const val OUTER_MARGIN_PX = 2
-    private const val MIN_CONTRAST_RATIO = 4.2f
-
-    private val DARK_INK = Color.parseColor("#FF111827")
+    private const val MIN_CONTRAST_RATIO = 4.5f
+    private val DARK_INK = Color.parseColor("#FF14171A")
     private val LIGHT_INK = Color.parseColor("#FFF8FAFC")
 
-    fun sampleStyle(bitmap: Bitmap, bounds: Rect): BlockVisualStyle {
+    fun sampleStyle(
+        bitmap: Bitmap,
+        bounds: Rect,
+        lineRects: List<Rect>,
+        screenWidth: Int,
+        density: Float
+    ): BlockVisualStyle {
         val bw = bitmap.width
         val bh = bitmap.height
-        if (bw <= 1 || bh <= 1 || bitmap.isRecycled) {
+        if (bw <= 2 || bh <= 2 || bitmap.isRecycled) {
             return BlockVisualStyle()
         }
 
-        val left = (bounds.left - OUTER_MARGIN_PX).coerceIn(0, bw - 1)
-        val right = (bounds.right + OUTER_MARGIN_PX).coerceIn(left + 1, bw)
-        val top = (bounds.top - OUTER_MARGIN_PX).coerceIn(0, bh - 1)
-        val bottom = (bounds.bottom + OUTER_MARGIN_PX).coerceIn(top + 1, bh)
-        val width = right - left
-        val height = bottom - top
+        val activeRects = if (lineRects.isNotEmpty()) lineRects else listOf(bounds)
+        val padPx = (1.5f * density).toInt().coerceAtLeast(1)
+        val patches = mutableListOf<LineInpaintPatch>()
+        val bgSamplesForOverall = mutableListOf<Int>()
 
-        val sliceCount = max(1, (height + SLICE_HEIGHT_PX - 1) / SLICE_HEIGHT_PX)
-        val sliceColors = IntArray(sliceCount)
-        val overallBuckets = HashMap<Int, BucketAccum>(64)
+        for (rawLine in activeRects) {
+            val padded = Rect(
+                (rawLine.left - padPx).coerceIn(0, bw - 1),
+                (rawLine.top - padPx).coerceIn(0, bh - 1),
+                (rawLine.right + padPx).coerceIn(1, bw),
+                (rawLine.bottom + padPx).coerceIn(1, bh)
+            )
+            if (padded.width() < 2 || padded.height() < 2) continue
 
-        val xStep = max(1, width / 48)
-        for (sliceIdx in 0 until sliceCount) {
-            val syStart = (top + sliceIdx * SLICE_HEIGHT_PX).coerceIn(0, bh - 1)
-            val syEnd = min(bottom, syStart + SLICE_HEIGHT_PX)
-            val yStep = max(1, (syEnd - syStart) / 3)
-            val sliceBuckets = HashMap<Int, BucketAccum>(32)
-
-            var y = syStart
-            while (y < syEnd) {
-                var x = left
-                while (x < right) {
-                    val px = bitmap.getPixel(x, y)
-                    addPixelToBucket(sliceBuckets, px)
-                    addPixelToBucket(overallBuckets, px)
-                    x += xStep
-                }
-                y += yStep
-            }
-
-            sliceColors[sliceIdx] = pickDominantColor(sliceBuckets)
+            val patch = buildInterpolatedPatch(bitmap, padded, bw, bh)
+            patches.add(LineInpaintPatch(padded, patch.first))
+            bgSamplesForOverall.addAll(patch.second)
         }
 
-        val dominantBg = pickDominantColor(overallBuckets)
-        val bgLuminance = relativeLuminance(dominantBg)
-        val fallbackInk = if (bgLuminance < 0.45f) LIGHT_INK else DARK_INK
+        val dominantBg = if (bgSamplesForOverall.isNotEmpty()) {
+            computeMedianColor(bgSamplesForOverall)
+        } else {
+            samplePerimeterBgColor(bitmap, bounds)
+        }
 
-        // Sample high-contrast foreground ink pixels inside bounds to match native glyph tone
-        val inkColor = sampleInkColor(
+        val bgLum = relativeLuminance(dominantBg)
+        val pillBgColor = buildCrispPillColor(dominantBg, bgLum)
+        val fallbackInk = if (bgLum < 0.45f) LIGHT_INK else DARK_INK
+
+        val inkColor = sampleTopContrastInkColor(
             bitmap = bitmap,
-            left = bounds.left.coerceIn(0, bw - 1),
-            top = bounds.top.coerceIn(0, bh - 1),
-            right = bounds.right.coerceIn(1, bw),
-            bottom = bounds.bottom.coerceIn(1, bh),
+            lineRects = activeRects,
             bgColor = dominantBg,
-            bgIsDark = bgLuminance < 0.45f,
+            bgLum = bgLum,
             fallbackInk = fallbackInk
         )
 
-        // Smooth any outlier slice that accidentally captured a dense stroke instead of background
-        for (i in sliceColors.indices) {
-            if (rgbDistance(sliceColors[i], dominantBg) > 55) {
-                // Blend back toward nearest neighbor or overall dominant if slice looks noisy
-                val prev = if (i > 0) sliceColors[i - 1] else dominantBg
-                if (rgbDistance(prev, dominantBg) <= 55) {
-                    sliceColors[i] = prev
-                } else {
-                    sliceColors[i] = dominantBg
-                }
-            }
-        }
+        val avgLineHeight = activeRects.map { it.height().toFloat() }.average().toFloat()
+            .coerceAtLeast(10f * density)
+        val isCenteredLabel = activeRects.size == 1 && bounds.width() < screenWidth * 0.32f
 
         return BlockVisualStyle(
             dominantBgColor = dominantBg,
+            pillBgColor = pillBgColor,
             textColor = inkColor,
-            sliceColors = sliceColors
+            avgOriginalLineHeight = avgLineHeight,
+            isCenteredLabel = isCenteredLabel,
+            linePatches = patches
         )
     }
 
-    fun dominantBgColor(bitmap: Bitmap, rect: Rect): Int {
+    /**
+     * Builds a compact (samples x 2) vertically-interpolated background patch from the 3px outer
+     * margin immediately above and below [lineRect], using 3-pixel medians with perimeter fallback
+     * whenever a neighbor icon or divider causes rgbDistance > 50.
+     */
+    private fun buildInterpolatedPatch(
+        bitmap: Bitmap,
+        lineRect: Rect,
+        bw: Int,
+        bh: Int
+    ): Pair<Bitmap, List<Int>> {
+        val left = lineRect.left.coerceIn(0, bw - 1)
+        val right = lineRect.right.coerceIn(left + 1, bw)
+        val top = lineRect.top.coerceIn(0, bh - 1)
+        val bottom = lineRect.bottom.coerceIn(top + 1, bh)
+
+        val width = right - left
+        val cols = (width / 6).coerceIn(4, 48)
+        val topRow = IntArray(cols)
+        val bottomRow = IntArray(cols)
+
+        val leftSamples = mutableListOf<Int>()
+        val rightSamples = mutableListOf<Int>()
+        val allTop = mutableListOf<Int>()
+        val allBottom = mutableListOf<Int>()
+
+        val yStep = max(1, (bottom - top) / 6)
+        var y = top
+        while (y < bottom) {
+            leftSamples.add(sampleHorizontalMedian(bitmap, (left - 3).coerceIn(0, bw - 1), y, bw))
+            rightSamples.add(sampleHorizontalMedian(bitmap, (right + 2).coerceIn(0, bw - 1), y, bw))
+            y += yStep
+        }
+        val leftMedian = computeMedianColor(leftSamples)
+        val rightMedian = computeMedianColor(rightSamples)
+
+        for (i in 0 until cols) {
+            val frac = if (cols == 1) 0.5f else i.toFloat() / (cols - 1).toFloat()
+            val x = (left + frac * (width - 1)).toInt().coerceIn(0, bw - 1)
+            val tColor = sampleVerticalMedian(bitmap, x, (top - 3).coerceIn(0, bh - 1), bh)
+            val bColor = sampleVerticalMedian(bitmap, x, (bottom + 2).coerceIn(0, bh - 1), bh)
+            topRow[i] = tColor
+            bottomRow[i] = bColor
+            allTop.add(tColor)
+            allBottom.add(bColor)
+        }
+
+        val perimeterList = ArrayList<Int>(allTop.size + allBottom.size + 2)
+        perimeterList.addAll(allTop)
+        perimeterList.addAll(allBottom)
+        perimeterList.add(leftMedian)
+        perimeterList.add(rightMedian)
+        val perimeterMedian = computeMedianColor(perimeterList)
+        val bottomMedian = computeMedianColor(allBottom)
+        val topMedian = computeMedianColor(allTop)
+
+        // Replace outlier columns caused by nearby icons, badges, or divider lines
+        for (i in 0 until cols) {
+            val t = topRow[i]
+            val b = bottomRow[i]
+            val topBad = rgbDistance(t, perimeterMedian) > 50
+            val botBad = rgbDistance(b, perimeterMedian) > 50
+            if (topBad && !botBad) {
+                topRow[i] = if (rgbDistance(b, bottomMedian) <= 50) b else perimeterMedian
+            } else if (botBad && !topBad) {
+                bottomRow[i] = if (rgbDistance(t, topMedian) <= 50) t else perimeterMedian
+            } else if (topBad && botBad) {
+                topRow[i] = perimeterMedian
+                bottomRow[i] = perimeterMedian
+            }
+        }
+
+        val patch = Bitmap.createBitmap(cols, 2, Bitmap.Config.ARGB_8888)
+        patch.setPixels(topRow, 0, cols, 0, 0, cols, 1)
+        patch.setPixels(bottomRow, 0, cols, 0, 1, cols, 1)
+
+        val collected = ArrayList<Int>(cols * 2)
+        for (c in topRow) collected.add(c)
+        for (c in bottomRow) collected.add(c)
+        return patch to collected
+    }
+
+    /**
+     * Isolates tight horizontal glyph line bands strictly inside [nodeBounds] for scripts missed
+     * by ML Kit OCR (e.g., Bangla/Cyrillic labels). NEVER returns oversized logo/icon regions!
+     */
+    fun isolateTightGlyphLineRects(
+        bitmap: Bitmap,
+        nodeBounds: Rect,
+        textLength: Int,
+        density: Float
+    ): List<Rect> {
+        val bw = bitmap.width
+        val bh = bitmap.height
+        if (bw <= 4 || bh <= 4 || bitmap.isRecycled) return emptyList()
+
+        val left = nodeBounds.left.coerceIn(0, bw - 1)
+        val right = nodeBounds.right.coerceIn(left + 1, bw)
+        val rawTop = nodeBounds.top.coerceIn(0, bh - 1)
+        val rawBottom = nodeBounds.bottom.coerceIn(rawTop + 1, bh)
+        val totalHeight = rawBottom - rawTop
+        val totalWidth = right - left
+        if (totalWidth < (12 * density).toInt() || totalHeight < (8 * density).toInt()) {
+            return emptyList()
+        }
+
+        // Tall icon + short label (e.g., Home Screen app icon): search strictly the bottom text strip!
+        val isTallIconLabel = totalHeight > (36f * density).toInt() && textLength <= 28
+        val searchTop = if (isTallIconLabel) {
+            (rawBottom - (26f * density).toInt()).coerceIn(rawTop, rawBottom - 1)
+        } else {
+            rawTop
+        }
+        val searchBottom = rawBottom
+
+        val minBandH = (8f * density).toInt().coerceAtLeast(6)
+        val maxBandH = (26f * density).toInt()
+        val xStep = 2
+        val minSpanPx = max(2, (2f * density).toInt())
+        val maxSpanPx = max(5, (7f * density).toInt())
+
+        val rowActive = BooleanArray(searchBottom - searchTop)
+        val rowCount = rowActive.size
+
+        for (ry in 0 until rowCount) {
+            val y = searchTop + ry
+            var transitions = 0
+            var satSum = 0f
+            var samples = 0
+            var prevLum = relativeLuminance(bitmap.getPixel(left, y))
+            var lastFlipX = left - maxSpanPx
+
+            var x = left + xStep
+            while (x < right) {
+                val px = bitmap.getPixel(x, y)
+                val lum = relativeLuminance(px)
+                val hsvSat = approxSaturation(px)
+                satSum += hsvSat
+                samples++
+
+                if (abs(lum - prevLum) > 0.24f) {
+                    val dist = x - lastFlipX
+                    if (dist in minSpanPx..maxSpanPx) {
+                        transitions++
+                    }
+                    lastFlipX = x
+                }
+                prevLum = lum
+                x += xStep
+            }
+
+            val avgSat = if (samples > 0) satSum / samples else 0f
+            // Reject colorful/saturated icon rows & blank rows
+            rowActive[ry] = transitions >= 3 && avgSat < 0.42f
+        }
+
+        // Group contiguous active rows into horizontal glyph bands
+        val rawBands = mutableListOf<Pair<Int, Int>>()
+        var inBand = false
+        var bandStart = 0
+        var gapTolerance = 0
+
+        for (ry in 0 until rowCount) {
+            if (rowActive[ry]) {
+                if (!inBand) {
+                    inBand = true
+                    bandStart = ry
+                }
+                gapTolerance = 0
+            } else if (inBand) {
+                gapTolerance++
+                if (gapTolerance > 2) {
+                    val bandEnd = ry - gapTolerance
+                    rawBands.add((searchTop + bandStart) to (searchTop + bandEnd + 1))
+                    inBand = false
+                }
+            }
+        }
+        if (inBand) {
+            rawBands.add((searchTop + bandStart) to (searchTop + rowCount))
+        }
+
+        val tightRects = mutableListOf<Rect>()
+        for ((bt, bb) in rawBands) {
+            val h = bb - bt
+            // Strict height filter: never accept tall solid blobs/logos > 26dp
+            if (h < minBandH || h > maxBandH) continue
+
+            // Tighten left & right strictly to high-contrast stroke columns inside this band
+            val bandBg = samplePerimeterBgColor(bitmap, Rect(left, bt, right, bb))
+            var minX = right
+            var maxX = left
+            var activeCols = 0
+
+            var x = left
+            while (x < right) {
+                var hits = 0
+                var y = bt
+                while (y < bb) {
+                    if (rgbDistance(bitmap.getPixel(x, y), bandBg) > 48) {
+                        hits++
+                    }
+                    y += 2
+                }
+                if (hits >= 1) {
+                    if (x < minX) minX = x
+                    if (x > maxX) maxX = x
+                    activeCols++
+                }
+                x += 2
+            }
+
+            if (activeCols >= 3 && maxX > minX + (10 * density).toInt()) {
+                tightRects.add(
+                    Rect(
+                        minX.coerceIn(0, bw - 1),
+                        bt.coerceIn(0, bh - 1),
+                        (maxX + 2).coerceIn(1, bw),
+                        bb.coerceIn(1, bh)
+                    )
+                )
+            }
+        }
+
+        return tightRects
+    }
+
+    fun samplePerimeterBgColor(bitmap: Bitmap, rect: Rect): Int {
         val bw = bitmap.width
         val bh = bitmap.height
         if (bw <= 1 || bh <= 1 || bitmap.isRecycled) return Color.BLACK
@@ -103,132 +315,23 @@ object InPlaceBackgroundSampler {
         val right = (rect.right + 2).coerceIn(left + 1, bw)
         val top = (rect.top - 2).coerceIn(0, bh - 1)
         val bottom = (rect.bottom + 2).coerceIn(top + 1, bh)
-        val xStep = max(1, (right - left) / 28)
-        val yStep = max(1, (bottom - top) / 10)
-        val buckets = HashMap<Int, BucketAccum>(32)
 
-        var y = top
-        while (y < bottom) {
-            var x = left
-            while (x < right) {
-                addPixelToBucket(buckets, bitmap.getPixel(x, y))
-                x += xStep
-            }
-            y += yStep
-        }
-        return pickDominantColor(buckets)
-    }
-
-    /**
-     * Tightens an overly wide Accessibility container Rect to the actual chat bubble / text ink
-     * region by comparing horizontal pixel colors against the outer wallpaper edge strips.
-     */
-    fun tightenRectToBubbleOrInk(bitmap: Bitmap, rawBounds: Rect, screenWidth: Int): Rect? {
-        val bw = bitmap.width
-        val bh = bitmap.height
-        if (bw <= 4 || bh <= 4 || bitmap.isRecycled) return null
-
-        val top = rawBounds.top.coerceIn(0, bh - 1)
-        val bottom = rawBounds.bottom.coerceIn(top + 1, bh)
-        val left = rawBounds.left.coerceIn(0, bw - 1)
-        val right = rawBounds.right.coerceIn(left + 1, bw)
-        val height = bottom - top
-        val width = right - left
-        if (height < 12 || width < 24) return null
-
-        // Sample left & right margin wallpaper color across this row band
-        val edgeWidth = min(14, max(4, width / 18))
-        val edgeBuckets = HashMap<Int, BucketAccum>(24)
-        val yStep = max(1, height / 14)
-        var y = top
-        while (y < bottom) {
-            for (dx in 0 until edgeWidth step 2) {
-                addPixelToBucket(edgeBuckets, bitmap.getPixel((left + dx).coerceIn(0, bw - 1), y))
-                addPixelToBucket(
-                    edgeBuckets,
-                    bitmap.getPixel((right - 1 - dx).coerceIn(0, bw - 1), y)
-                )
-            }
-            y += yStep
-        }
-        val edgeBg = pickDominantColor(edgeBuckets)
-
-        // Find horizontal span where pixels differ noticeably from the edge wallpaper
-        val xStep = 3
-        val threshold = 22
-        var minActiveX = right
-        var maxActiveX = left
-        var activeCols = 0
-
+        val samples = mutableListOf<Int>()
+        val xStep = max(1, (right - left) / 14)
         var x = left
         while (x < right) {
-            var diffCount = 0
-            var sampleCount = 0
-            var sy = top
-            while (sy < bottom) {
-                if (rgbDistance(bitmap.getPixel(x, sy), edgeBg) > threshold) {
-                    diffCount++
-                }
-                sampleCount++
-                sy += yStep
-            }
-            if (sampleCount > 0 && diffCount.toFloat() / sampleCount >= 0.18f) {
-                if (x < minActiveX) minActiveX = x
-                if (x > maxActiveX) maxActiveX = x
-                activeCols++
-            }
+            samples.add(bitmap.getPixel(x, top))
+            samples.add(bitmap.getPixel(x, (bottom - 1).coerceIn(0, bh - 1)))
             x += xStep
         }
-
-        if (activeCols < 4 || maxActiveX <= minActiveX) return null
-
-        val tightenedWidth = maxActiveX - minActiveX
-        // Reject if tightening barely worked and still spans > 90% of screen width uniformly
-        if (tightenedWidth > (screenWidth * 0.88f).toInt()) return null
-
-        // Now tighten vertically inside the detected bubble span
-        var minActiveY = bottom
-        var maxActiveY = top
-        val innerBgBuckets = HashMap<Int, BucketAccum>(24)
-        val bxStep = max(1, tightenedWidth / 24)
-        var vy = top
-        while (vy < bottom) {
-            var bx = minActiveX
-            while (bx < maxActiveX) {
-                addPixelToBucket(innerBgBuckets, bitmap.getPixel(bx.coerceIn(0, bw - 1), vy))
-                bx += bxStep
-            }
-            vy += max(1, height / 16)
+        val yStep = max(1, (bottom - top) / 6)
+        var y = top
+        while (y < bottom) {
+            samples.add(bitmap.getPixel(left, y))
+            samples.add(bitmap.getPixel((right - 1).coerceIn(0, bw - 1), y))
+            y += yStep
         }
-        val bubbleBg = pickDominantColor(innerBgBuckets)
-
-        var sy = top
-        while (sy < bottom) {
-            var inkHits = 0
-            var bx = minActiveX
-            while (bx < maxActiveX) {
-                val px = bitmap.getPixel(bx.coerceIn(0, bw - 1), sy)
-                if (rgbDistance(px, edgeBg) > threshold || rgbDistance(px, bubbleBg) > 38) {
-                    inkHits++
-                }
-                bx += bxStep
-            }
-            if (inkHits >= 2) {
-                if (sy < minActiveY) minActiveY = sy
-                if (sy > maxActiveY) maxActiveY = sy
-            }
-            sy += 2
-        }
-
-        val finalTop = if (minActiveY < maxActiveY) minActiveY else top
-        val finalBottom = if (minActiveY < maxActiveY) maxActiveY else bottom
-        val rect = Rect(
-            (minActiveX + 4).coerceIn(0, bw - 1),
-            (finalTop + 2).coerceIn(0, bh - 1),
-            (maxActiveX - 4).coerceIn(1, bw),
-            (finalBottom - 2).coerceIn(1, bh)
-        )
-        return if (rect.width() >= 20 && rect.height() >= 14) rect else null
+        return computeMedianColor(samples)
     }
 
     fun rgbDistance(c1: Int, c2: Int): Int {
@@ -238,85 +341,115 @@ object InPlaceBackgroundSampler {
         return abs(dr) + abs(dg) + abs(db)
     }
 
-    private fun sampleInkColor(
+    private fun buildCrispPillColor(dominantBg: Int, bgLum: Float): Int {
+        var r = Color.red(dominantBg)
+        var g = Color.green(dominantBg)
+        var b = Color.blue(dominantBg)
+        if (bgLum >= 0.45f) {
+            // Brighten 4% on light backgrounds
+            r = (r + (255 - r) * 0.04f).toInt().coerceIn(0, 255)
+            g = (g + (255 - g) * 0.04f).toInt().coerceIn(0, 255)
+            b = (b + (255 - b) * 0.04f).toInt().coerceIn(0, 255)
+        } else {
+            // Darken 4% on dark backgrounds
+            r = (r * 0.96f).toInt().coerceIn(0, 255)
+            g = (g * 0.96f).toInt().coerceIn(0, 255)
+            b = (b * 0.96f).toInt().coerceIn(0, 255)
+        }
+        return Color.argb(242, r, g, b)
+    }
+
+    /**
+     * Picks ink color from the top 15% highest-contrast stroke pixels inside [lineRects].
+     */
+    private fun sampleTopContrastInkColor(
         bitmap: Bitmap,
-        left: Int,
-        top: Int,
-        right: Int,
-        bottom: Int,
+        lineRects: List<Rect>,
         bgColor: Int,
-        bgIsDark: Boolean,
+        bgLum: Float,
         fallbackInk: Int
     ): Int {
-        val width = right - left
-        val height = bottom - top
-        if (width < 4 || height < 4) return fallbackInk
+        val bw = bitmap.width
+        val bh = bitmap.height
+        val candidates = ArrayList<Pair<Int, Int>>(128) // distance to bg -> pixel color
 
-        val xStep = max(1, width / 40)
-        val yStep = max(1, height / 16)
-        val bgLum = relativeLuminance(bgColor)
-        val inkBuckets = HashMap<Int, BucketAccum>(24)
+        for (r in lineRects) {
+            val left = r.left.coerceIn(0, bw - 1)
+            val right = r.right.coerceIn(left + 1, bw)
+            val top = r.top.coerceIn(0, bh - 1)
+            val bottom = r.bottom.coerceIn(top + 1, bh)
+            val xStep = max(1, (right - left) / 28)
+            val yStep = max(1, (bottom - top) / 10)
 
-        var y = top
-        while (y < bottom) {
-            var x = left
-            while (x < right) {
-                val px = bitmap.getPixel(x, y)
-                val dist = rgbDistance(px, bgColor)
-                if (dist > 95) {
-                    val lum = relativeLuminance(px)
-                    val validDirection = if (bgIsDark) lum > bgLum + 0.25f else lum < bgLum - 0.20f
-                    if (validDirection) {
-                        addPixelToBucket(inkBuckets, px)
+            var y = top
+            while (y < bottom) {
+                var x = left
+                while (x < right) {
+                    val px = bitmap.getPixel(x, y)
+                    val dist = rgbDistance(px, bgColor)
+                    if (dist > 60) {
+                        candidates.add(dist to px)
                     }
+                    x += xStep
                 }
-                x += xStep
+                y += yStep
             }
-            y += yStep
         }
 
-        if (inkBuckets.isEmpty()) return fallbackInk
-        val candidate = pickDominantColor(inkBuckets)
-        val contrast = contrastRatio(bgLum, relativeLuminance(candidate))
-        return if (contrast >= MIN_CONTRAST_RATIO) candidate else fallbackInk
-    }
-
-    private class BucketAccum(
-        var count: Int = 0,
-        var sumR: Long = 0,
-        var sumG: Long = 0,
-        var sumB: Long = 0
-    )
-
-    private fun addPixelToBucket(buckets: HashMap<Int, BucketAccum>, pixel: Int) {
-        val r = Color.red(pixel)
-        val g = Color.green(pixel)
-        val b = Color.blue(pixel)
-        // 16-level RGB quantization per channel (12-bit key)
-        val key = ((r ushr 4) shl 8) or ((g ushr 4) shl 4) or (b ushr 4)
-        val acc = buckets[key]
-        if (acc == null) {
-            buckets[key] = BucketAccum(1, r.toLong(), g.toLong(), b.toLong())
+        if (candidates.size < 6) return fallbackInk
+        candidates.sortByDescending { it.first }
+        val topCount = max(3, (candidates.size * 0.15f).toInt())
+        val topPixels = candidates.take(topCount).map { it.second }
+        val ink = computeMedianColor(topPixels)
+        return if (contrastRatio(bgLum, relativeLuminance(ink)) >= MIN_CONTRAST_RATIO) {
+            ink
         } else {
-            acc.count++
-            acc.sumR += r
-            acc.sumG += g
-            acc.sumB += b
+            fallbackInk
         }
     }
 
-    private fun pickDominantColor(buckets: HashMap<Int, BucketAccum>): Int {
-        var best: BucketAccum? = null
-        for (acc in buckets.values) {
-            if (best == null || acc.count > best.count) {
-                best = acc
-            }
-        }
-        if (best == null || best.count == 0) return Color.parseColor("#FF0F172A")
-        val r = (best.sumR / best.count).toInt().coerceIn(0, 255)
-        val g = (best.sumG / best.count).toInt().coerceIn(0, 255)
-        val b = (best.sumB / best.count).toInt().coerceIn(0, 255)
-        return Color.rgb(r, g, b)
+    private fun sampleVerticalMedian(bitmap: Bitmap, x: Int, centerY: Int, bh: Int): Int {
+        val c1 = bitmap.getPixel(x, (centerY - 1).coerceIn(0, bh - 1))
+        val c2 = bitmap.getPixel(x, centerY.coerceIn(0, bh - 1))
+        val c3 = bitmap.getPixel(x, (centerY + 1).coerceIn(0, bh - 1))
+        return medianOf3(c1, c2, c3)
+    }
+
+    private fun sampleHorizontalMedian(bitmap: Bitmap, centerX: Int, y: Int, bw: Int): Int {
+        val c1 = bitmap.getPixel((centerX - 1).coerceIn(0, bw - 1), y)
+        val c2 = bitmap.getPixel(centerX.coerceIn(0, bw - 1), y)
+        val c3 = bitmap.getPixel((centerX + 1).coerceIn(0, bw - 1), y)
+        return medianOf3(c1, c2, c3)
+    }
+
+    private fun medianOf3(a: Int, b: Int, c: Int): Int {
+        val r = median3Int(Color.red(a), Color.red(b), Color.red(c))
+        val g = median3Int(Color.green(a), Color.green(b), Color.green(c))
+        val bl = median3Int(Color.blue(a), Color.blue(b), Color.blue(c))
+        return Color.rgb(r, g, bl)
+    }
+
+    private fun median3Int(a: Int, b: Int, c: Int): Int =
+        max(min(a, b), min(max(a, b), c))
+
+    private fun computeMedianColor(colors: List<Int>): Int {
+        if (colors.isEmpty()) return Color.parseColor("#FF0F172A")
+        if (colors.size == 1) return colors[0]
+        val rs = IntArray(colors.size) { Color.red(colors[it]) }.apply { sort() }
+        val gs = IntArray(colors.size) { Color.green(colors[it]) }.apply { sort() }
+        val bs = IntArray(colors.size) { Color.blue(colors[it]) }.apply { sort() }
+        val mid = colors.size / 2
+        return Color.rgb(rs[mid], gs[mid], bs[mid])
+    }
+
+    private fun approxSaturation(color: Int): Float {
+        val r = Color.red(color)
+        val g = Color.green(color)
+        val b = Color.blue(color)
+        val maxC = max(r, max(g, b))
+        if (maxC == 0) return 0f
+        val minC = min(r, min(g, b))
+        return (maxC - minC).toFloat() / maxC.toFloat()
     }
 
     private fun relativeLuminance(color: Int): Float {

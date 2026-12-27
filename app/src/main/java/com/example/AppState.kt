@@ -2,6 +2,7 @@ package com.example
 
 import android.content.ComponentName
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Rect
 import android.os.PowerManager
@@ -12,16 +13,33 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.util.concurrent.ConcurrentHashMap
 
+class LineInpaintPatch(
+    val rect: Rect,
+    val patchBitmap: Bitmap
+)
+
 class BlockVisualStyle(
     val dominantBgColor: Int = Color.parseColor("#FF0F172A"),
+    val pillBgColor: Int = Color.parseColor("#F20F172A"),
     val textColor: Int = Color.parseColor("#FFF8FAFC"),
-    val sliceColors: IntArray = intArrayOf()
-)
+    val avgOriginalLineHeight: Float = 0f,
+    val isCenteredLabel: Boolean = false,
+    val linePatches: List<LineInpaintPatch> = emptyList()
+) {
+    fun recyclePatches() {
+        for (patch in linePatches) {
+            if (!patch.patchBitmap.isRecycled) {
+                patch.patchBitmap.recycle()
+            }
+        }
+    }
+}
 
 data class DetectedTextBlock(
     val id: Int,
     val originalText: String,
     val bounds: Rect,
+    val originalLineRects: List<Rect> = listOf(bounds),
     val fromOcr: Boolean = false,
     val translations: ConcurrentHashMap<String, String> = ConcurrentHashMap(),
     var visualStyle: BlockVisualStyle = BlockVisualStyle()

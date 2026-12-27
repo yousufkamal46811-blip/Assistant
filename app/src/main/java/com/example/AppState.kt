@@ -2,6 +2,7 @@ package com.example
 
 import android.content.ComponentName
 import android.content.Context
+import android.graphics.Color
 import android.graphics.Rect
 import android.os.PowerManager
 import android.provider.Settings
@@ -11,12 +12,19 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.util.concurrent.ConcurrentHashMap
 
+class BlockVisualStyle(
+    val dominantBgColor: Int = Color.parseColor("#FF0F172A"),
+    val textColor: Int = Color.parseColor("#FFF8FAFC"),
+    val sliceColors: IntArray = intArrayOf()
+)
+
 data class DetectedTextBlock(
     val id: Int,
     val originalText: String,
     val bounds: Rect,
     val fromOcr: Boolean = false,
-    val translations: ConcurrentHashMap<String, String> = ConcurrentHashMap()
+    val translations: ConcurrentHashMap<String, String> = ConcurrentHashMap(),
+    var visualStyle: BlockVisualStyle = BlockVisualStyle()
 ) {
     fun textFor(mode: String): String = when (mode) {
         LANG_ORIGINAL -> originalText

@@ -8,12 +8,14 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.LinearGradient
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.Typeface
 import android.text.Layout
 import android.text.StaticLayout
 import android.text.TextPaint
+import android.util.TypedValue
 import android.view.GestureDetector
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
@@ -22,16 +24,29 @@ import android.view.animation.DecelerateInterpolator
 import kotlin.math.max
 import kotlin.math.min
 
+/**
+ * Seamless Google-Lens-style 5x zoomable canvas:
+ * - Zero hardcoded dark boxes or cyan/teal border strokes!
+ * - Paints local 7px horizontal background slices (sampled from the original screenshot)
+ *   with a soft 3dp rounded edge so original foreign glyphs vanish into the exact bubble/page color.
+ * - Automatic high-contrast ink color + binary-search auto-fit StaticLayout (9sp..19sp).
+ */
 class ZoomableTranslateCanvasView(
     context: Context,
     private val screenshot: Bitmap,
     private val onSingleBlockTap: (DetectedTextBlock) -> Unit,
+    private val onEmptySpaceTap: () -> Unit,
     private val onMultiSelectionChanged: (Int) -> Unit,
     private val onZoomChanged: (Float) -> Unit
 ) : View(context) {
 
     private val density = context.resources.displayMetrics.density
     private fun dpF(value: Float): Float = value * density
+    private fun spF(value: Float): Float = TypedValue.applyDimension(
+        TypedValue.COMPLEX_UNIT_SP,
+        value,
+        resources.displayMetrics
+    )
 
     private var blocks: List<DetectedTextBlock> = emptyList()
     private var displayMode: String = LANG_BANGLA
@@ -45,7 +60,7 @@ class ZoomableTranslateCanvasView(
     private var transX = 0f
     private var transY = 0f
     private var zoomAnimator: ValueAnimator? = null
-    private var glowAlpha = 0.7f
+    private var glowAlpha = 0.65f
     private var glowAnimator: ValueAnimator? = null
 
     private val minScale = 1.0f
@@ -53,38 +68,29 @@ class ZoomableTranslateCanvasView(
 
     // Reusable drawing objects
     private val bitmapPaint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG)
-    private val dimPaint = Paint().apply { color = Color.parseColor("#32000000") }
-    private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        strokeWidth = dpF(4f)
-    }
-    private val boxFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    private val sliceFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
-        color = Color.parseColor("#EB0B1429")
     }
-    private val boxStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    private val loadingBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        strokeWidth = dpF(1.0f)
-        color = Color.parseColor("#8800E5C0")
+        strokeWidth = dpF(3.5f)
     }
-    private val englishBoxStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        strokeWidth = dpF(1.0f)
-        color = Color.parseColor("#994DA3FF")
+    // Highlight paints used ONLY on active tap / multi-select (never on normal translated text!)
+    private val activeTapHighlightFill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = Color.parseColor("#2A00E5C0")
     }
-    private val selectedStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    private val activeTapHighlightStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        strokeWidth = dpF(2.2f)
-        color = Color.parseColor("#FF00E5C0")
+        color = Color.parseColor("#AA00E5C0")
     }
     private val multiSelectedFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
-        color = Color.parseColor("#F0083847")
+        color = Color.parseColor("#33F59E0B")
     }
     private val multiSelectedStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        strokeWidth = dpF(2.2f)
-        color = Color.parseColor("#FFF59E0B")
+        color = Color.parseColor("#EEF59E0B")
     }
     private val badgeFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
@@ -96,12 +102,12 @@ class ZoomableTranslateCanvasView(
         textAlign = Paint.Align.CENTER
     }
     private val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
-        color = Color.WHITE
         typeface = Typeface.create(Typeface.DEFAULT, Typeface.NORMAL)
     }
 
     private val renderedBoxes = mutableListOf<Pair<RectF, DetectedTextBlock>>()
     private val contentDestRect = RectF()
+    private val clipPath = Path()
     private val tempRect = RectF()
 
     private val scaleGestureDetector = ScaleGestureDetector(
@@ -174,7 +180,9 @@ class ZoomableTranslateCanvasView(
                     }
                     return true
                 }
-                return false
+                // Tapping empty wallpaper toggles hiding/showing overlay toolbars
+                onEmptySpaceTap()
+                return true
             }
         }
     )
@@ -182,7 +190,7 @@ class ZoomableTranslateCanvasView(
     fun startGlow() {
         glowAnimator?.cancel()
         isLoading = true
-        glowAnimator = ValueAnimator.ofFloat(0.35f, 1.0f).apply {
+        glowAnimator = ValueAnimator.ofFloat(0.28f, 0.90f).apply {
             duration = 850L
             repeatMode = ValueAnimator.REVERSE
             repeatCount = ValueAnimator.INFINITE
@@ -198,7 +206,6 @@ class ZoomableTranslateCanvasView(
         glowAnimator?.cancel()
         glowAnimator = null
         isLoading = false
-        glowAlpha = 0.22f
         invalidate()
     }
 
@@ -207,9 +214,6 @@ class ZoomableTranslateCanvasView(
         invalidate()
     }
 
-    /**
-     * Switches display language mode ("bn", "en", "orig") while strictly preserving zoom and pan.
-     */
     fun setDisplayMode(mode: String) {
         displayMode = mode
         invalidate()
@@ -310,7 +314,7 @@ class ZoomableTranslateCanvasView(
         val h = height.toFloat()
         if (w <= 0f || h <= 0f || screenshot.isRecycled) return
 
-        // Transform canvas: screenshot + vector StaticLayout text stay crystal-sharp up to 500%!
+        // Transform canvas: original wallpaper + seamless local fills + crisp vector text up to 500%!
         canvas.save()
         canvas.translate(transX, transY)
         canvas.scale(currentScale, currentScale)
@@ -318,133 +322,189 @@ class ZoomableTranslateCanvasView(
         contentDestRect.set(0f, 0f, w, h)
         canvas.drawBitmap(screenshot, null, contentDestRect, bitmapPaint)
 
-        if (displayMode != LANG_ORIGINAL) {
-            canvas.drawRect(contentDestRect, dimPaint)
-        }
-
         renderedBoxes.clear()
         val scaleX = w / max(1, screenshot.width).toFloat()
         val scaleY = h / max(1, screenshot.height).toFloat()
-        val padX = dpF(3.5f)
+        val cornerRadius = dpF(3f)
+        val padX = dpF(2f)
         val padY = dpF(1.5f)
-
-        val showBoxes = displayMode != LANG_ORIGINAL
-        val strokePaintForMode =
-            if (displayMode == LANG_ENGLISH) englishBoxStrokePaint else boxStrokePaint
+        val showTranslations = displayMode != LANG_ORIGINAL
         val selectedOrderMap = multiSelectedIds.withIndex().associate { (i, id) -> id to (i + 1) }
 
-        for (block in blocks) {
-            val rLeft = (block.bounds.left * scaleX - padX).coerceIn(0f, w - 8f)
-            val rTop = (block.bounds.top * scaleY - padY).coerceIn(0f, h - 8f)
-            val rRight = (block.bounds.right * scaleX + padX).coerceIn(rLeft + 22f, w)
-            val rBottom = (block.bounds.bottom * scaleY + padY).coerceIn(rTop + 16f, h)
-            val boxRect = RectF(rLeft, rTop, rRight, rBottom)
+        val minFontPx = spF(9f)
+        val maxFontPx = spF(19f)
 
-            if (!showBoxes) {
-                renderedBoxes.add(boxRect to block)
+        for (block in blocks) {
+            val rLeft = (block.bounds.left * scaleX - padX).coerceIn(0f, w - 4f)
+            val rTop = (block.bounds.top * scaleY - padY).coerceIn(0f, h - 4f)
+            val rRight = (block.bounds.right * scaleX + padX).coerceIn(rLeft + 16f, w)
+            val rBottom = (block.bounds.bottom * scaleY + padY).coerceIn(rTop + 12f, h)
+            val boxRect = RectF(rLeft, rTop, rRight, rBottom)
+            renderedBoxes.add(boxRect to block)
+
+            if (!showTranslations) {
+                // Still show selection highlight if user tapped/multi-selected in Original mode
+                drawSelectionHighlightIfNeeded(
+                    canvas,
+                    boxRect,
+                    cornerRadius,
+                    isSingleSelected = selectedBlockId == block.id,
+                    multiIndex = selectedOrderMap[block.id]
+                )
                 continue
             }
 
+            // Skip drawing un-translated placeholders while actively loading first pass
+            if (isLoading && !block.translations.containsKey(displayMode)) {
+                continue
+            }
+
+            val style = block.visualStyle
             val displayText = block.textFor(displayMode)
-            val boxWidth = max(20f, boxRect.width() - dpF(5f))
-            val boxHeight = max(14f, boxRect.height() - dpF(2.5f))
 
-            var fontSizePx = min(max(boxHeight * 0.68f, dpF(8.5f)), dpF(18f))
-            var layout: StaticLayout? = null
-            while (fontSizePx >= dpF(7.2f)) {
-                textPaint.textSize = fontSizePx
-                val candidate = StaticLayout.Builder.obtain(
-                    displayText,
-                    0,
-                    displayText.length,
-                    textPaint,
-                    boxWidth.toInt()
-                )
-                    .setAlignment(Layout.Alignment.ALIGN_NORMAL)
-                    .setIncludePad(false)
-                    .setLineSpacing(0f, 1.0f)
-                    .build()
-                layout = candidate
-                if (candidate.height <= boxHeight + dpF(5f)) break
-                fontSizePx -= dpF(0.9f)
-            }
-
-            val finalLayout = layout ?: continue
-            val renderedHeight = max(boxRect.height(), finalLayout.height + dpF(5f))
-            val drawBox = RectF(
-                boxRect.left,
-                boxRect.top,
-                boxRect.right,
-                min(h - dpF(3f), boxRect.top + renderedHeight)
-            )
-            renderedBoxes.add(drawBox to block)
-
-            val multiIndex = selectedOrderMap[block.id]
-            val isSingleSelected = selectedBlockId == block.id
-
-            val fill = if (multiIndex != null) multiSelectedFillPaint else boxFillPaint
-            val stroke = when {
-                multiIndex != null -> multiSelectedStrokePaint
-                isSingleSelected -> selectedStrokePaint
-                else -> strokePaintForMode
-            }
-            // Keep strokes visually crisp when zoomed in
-            val baseStrokeWidth = when {
-                multiIndex != null -> dpF(2.0f)
-                isSingleSelected -> dpF(2.0f)
-                else -> dpF(0.9f)
-            }
-            stroke.strokeWidth = baseStrokeWidth / max(1f, currentScale * 0.65f)
-
-            canvas.drawRoundRect(drawBox, dpF(5.5f), dpF(5.5f), fill)
-            canvas.drawRoundRect(drawBox, dpF(5.5f), dpF(5.5f), stroke)
-
+            // 1. Paint seamless local background slices (ZERO border stroke!)
+            clipPath.reset()
+            clipPath.addRoundRect(boxRect, cornerRadius, cornerRadius, Path.Direction.CW)
             canvas.save()
-            canvas.clipRect(drawBox)
-            val textY = drawBox.top + max(dpF(1.5f), (drawBox.height() - finalLayout.height) / 2f)
-            canvas.translate(drawBox.left + dpF(2.5f), textY)
-            finalLayout.draw(canvas)
+            canvas.clipPath(clipPath)
+
+            val slices = style.sliceColors
+            if (slices.isNotEmpty()) {
+                val sliceH = boxRect.height() / slices.size.toFloat()
+                for (i in slices.indices) {
+                    sliceFillPaint.color = slices[i]
+                    val syTop = boxRect.top + i * sliceH
+                    // Tiny 0.6px overlap prevents hairline anti-alias seams between adjacent strips
+                    val syBottom = if (i == slices.lastIndex) boxRect.bottom else syTop + sliceH + 0.6f
+                    canvas.drawRect(boxRect.left, syTop, boxRect.right, syBottom, sliceFillPaint)
+                }
+            } else {
+                sliceFillPaint.color = style.dominantBgColor
+                canvas.drawRect(boxRect, sliceFillPaint)
+            }
             canvas.restore()
 
-            // Numbered badge in multi-line selection mode
-            if (multiIndex != null) {
-                val badgeRadius = dpF(9f) / max(1f, currentScale * 0.5f)
-                val cx = drawBox.left + badgeRadius * 0.35f
-                val cy = drawBox.top + badgeRadius * 0.35f
-                canvas.drawCircle(cx, cy, badgeRadius, badgeFillPaint)
-                badgeTextPaint.textSize = badgeRadius * 1.25f
-                val fm = badgeTextPaint.fontMetrics
-                val baseline = cy - (fm.ascent + fm.descent) / 2f
-                canvas.drawText(multiIndex.toString(), cx, baseline, badgeTextPaint)
-            }
+            // 2. Binary-search font size strictly within 9sp..19sp to fit inside native bubble bounds
+            val availW = max(12f, boxRect.width() - dpF(2.5f)).toInt()
+            val availH = max(10f, boxRect.height() - dpF(1f))
+            textPaint.color = style.textColor
+
+            val fitLayout = fitTextBinarySearch(
+                text = displayText,
+                availWidth = availW,
+                availHeight = availH,
+                minPx = minFontPx,
+                maxPx = maxFontPx
+            )
+
+            canvas.save()
+            canvas.clipPath(clipPath)
+            val textY = boxRect.top + max(0f, (boxRect.height() - fitLayout.height) / 2f)
+            canvas.translate(boxRect.left + dpF(1.25f), textY)
+            fitLayout.draw(canvas)
+            canvas.restore()
+
+            // 3. Draw subtle highlight ONLY while actively tapped or multi-selected
+            drawSelectionHighlightIfNeeded(
+                canvas,
+                boxRect,
+                cornerRadius,
+                isSingleSelected = selectedBlockId == block.id,
+                multiIndex = selectedOrderMap[block.id]
+            )
         }
 
         canvas.restore()
 
-        // Screen-space glowing border around viewport
-        if (isLoading || displayMode != LANG_ORIGINAL) {
-            borderPaint.alpha = (glowAlpha * 255).toInt().coerceIn(32, 255)
-            borderPaint.shader = LinearGradient(
+        // Show subtle animated border ONLY while actively translating
+        if (isLoading) {
+            loadingBorderPaint.alpha = (glowAlpha * 255).toInt().coerceIn(32, 240)
+            loadingBorderPaint.shader = LinearGradient(
                 0f, 0f, w, h,
-                if (displayMode == LANG_ENGLISH) {
-                    intArrayOf(
-                        Color.parseColor("#FF4DA3FF"),
-                        Color.parseColor("#FF00E5C0"),
-                        Color.parseColor("#FF4DA3FF")
-                    )
-                } else {
-                    intArrayOf(
-                        Color.parseColor("#FF00E5C0"),
-                        Color.parseColor("#FF4DA3FF"),
-                        Color.parseColor("#FF00E5C0")
-                    )
-                },
+                intArrayOf(
+                    Color.parseColor("#FF00E5C0"),
+                    Color.parseColor("#FF4DA3FF"),
+                    Color.parseColor("#FF00E5C0")
+                ),
                 null,
                 Shader.TileMode.CLAMP
             )
             val inset = dpF(2f)
             tempRect.set(inset, inset, w - inset, h - inset)
-            canvas.drawRoundRect(tempRect, dpF(16f), dpF(16f), borderPaint)
+            canvas.drawRoundRect(tempRect, dpF(16f), dpF(16f), loadingBorderPaint)
         }
+    }
+
+    private fun drawSelectionHighlightIfNeeded(
+        canvas: Canvas,
+        boxRect: RectF,
+        cornerRadius: Float,
+        isSingleSelected: Boolean,
+        multiIndex: Int?
+    ) {
+        if (multiIndex != null) {
+            multiSelectedStrokePaint.strokeWidth = dpF(1.8f) / max(1f, currentScale * 0.6f)
+            canvas.drawRoundRect(boxRect, cornerRadius, cornerRadius, multiSelectedFillPaint)
+            canvas.drawRoundRect(boxRect, cornerRadius, cornerRadius, multiSelectedStrokePaint)
+
+            val badgeRadius = dpF(8.5f) / max(1f, currentScale * 0.5f)
+            val cx = boxRect.left + badgeRadius * 0.45f
+            val cy = boxRect.top + badgeRadius * 0.45f
+            canvas.drawCircle(cx, cy, badgeRadius, badgeFillPaint)
+            badgeTextPaint.textSize = badgeRadius * 1.25f
+            val fm = badgeTextPaint.fontMetrics
+            val baseline = cy - (fm.ascent + fm.descent) / 2f
+            canvas.drawText(multiIndex.toString(), cx, baseline, badgeTextPaint)
+        } else if (isSingleSelected) {
+            activeTapHighlightStroke.strokeWidth = dpF(1.6f) / max(1f, currentScale * 0.6f)
+            canvas.drawRoundRect(boxRect, cornerRadius, cornerRadius, activeTapHighlightFill)
+            canvas.drawRoundRect(boxRect, cornerRadius, cornerRadius, activeTapHighlightStroke)
+        }
+    }
+
+    private fun fitTextBinarySearch(
+        text: String,
+        availWidth: Int,
+        availHeight: Float,
+        minPx: Float,
+        maxPx: Float
+    ): StaticLayout {
+        // Estimate a sensible ceiling so short single-row labels never balloon into giant headers
+        val singleRowCap = min(maxPx, max(minPx, availHeight * 0.80f))
+        var low = minPx
+        var high = if (text.length <= 24 && availHeight < spF(42f)) singleRowCap else maxPx
+        if (high < low) high = low
+
+        var bestLayout = buildLayout(text, availWidth, low)
+        if (bestLayout.height > availHeight) {
+            return bestLayout
+        }
+
+        repeat(7) {
+            val mid = (low + high) / 2f
+            val candidate = buildLayout(text, availWidth, mid)
+            if (candidate.height <= availHeight + dpF(1.5f)) {
+                bestLayout = candidate
+                low = mid
+            } else {
+                high = mid
+            }
+        }
+        return bestLayout
+    }
+
+    private fun buildLayout(text: String, widthPx: Int, textSizePx: Float): StaticLayout {
+        textPaint.textSize = textSizePx
+        return StaticLayout.Builder.obtain(
+            text,
+            0,
+            text.length,
+            textPaint,
+            widthPx.coerceAtLeast(10)
+        )
+            .setAlignment(Layout.Alignment.ALIGN_NORMAL)
+            .setIncludePad(false)
+            .setLineSpacing(0f, 1.04f)
+            .build()
     }
 }

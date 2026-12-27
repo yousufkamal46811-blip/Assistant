@@ -80,6 +80,9 @@ class ScreenTranslateOverlayView(
     private var popupJob: Job? = null
     private var currentPopupText: String = ""
     private var currentSelectedSubstring: String = ""
+    private var topStackView: LinearLayout? = null
+    private var bottomWrapperView: LinearLayout? = null
+    private var chromeVisible = true
     private var dismissed = false
 
     fun show() {
@@ -91,6 +94,7 @@ class ScreenTranslateOverlayView(
                     when {
                         sheetBackdrop?.visibility == View.VISIBLE -> closePartialSheet()
                         zoomCanvas?.isMultiSelectMode() == true -> toggleMultiSelectMode(false)
+                        !chromeVisible -> setChromeVisible(true)
                         else -> onDismissRequest()
                     }
                     return true
@@ -102,12 +106,15 @@ class ScreenTranslateOverlayView(
         container.requestFocus()
         container.setBackgroundColor(Color.BLACK)
 
-        // 1. Zoomable 5x Canvas (screenshot + sharp vector text + multi-line selection)
+        // 1. Zoomable 5x Canvas (seamless local fills + sharp vector text + multi-line selection)
         val canvas = ZoomableTranslateCanvasView(
             context = context,
             screenshot = screenshot,
             onSingleBlockTap = { block ->
                 openPartialSheet(listOf(block))
+            },
+            onEmptySpaceTap = {
+                setChromeVisible(!chromeVisible)
             },
             onMultiSelectionChanged = { count ->
                 updateMultiConfirmChip(count)
@@ -126,7 +133,7 @@ class ScreenTranslateOverlayView(
         zoomCanvas = canvas
         container.addView(canvas)
 
-        // 2. Top Floating 3-Way Language Switcher Pill + Status Badge
+        // 2. Top Floating 3-Way Language Switcher Pill + Status Badge (compact & translucent)
         val topStack = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
@@ -135,26 +142,26 @@ class ScreenTranslateOverlayView(
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 Gravity.TOP
             ).apply {
-                topMargin = getStatusBarHeight() + dp(10)
+                topMargin = getStatusBarHeight() + dp(6)
             }
         }
+        topStackView = topStack
         topStack.addView(buildTopLanguageSwitcher())
         val badge = TextView(context).apply {
             text = if (currentDisplayMode == LANG_ENGLISH) "Scanning screen..." else "স্ক্রিন স্ক্যান করা হচ্ছে..."
             setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-            setPadding(dp(14), dp(6), dp(14), dp(6))
+            setPadding(dp(12), dp(5), dp(12), dp(5))
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#E60E172E"))
-                cornerRadius = dpF(16f)
-                setStroke(dp(1), Color.parseColor("#8800E5C0"))
+                setColor(Color.parseColor("#C80E172E"))
+                cornerRadius = dpF(14f)
             }
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply {
-                topMargin = dp(8)
+                topMargin = dp(6)
             }
         }
         statusBadge = badge
@@ -166,13 +173,14 @@ class ScreenTranslateOverlayView(
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
             val navH = getNavigationBarHeight()
-            setPadding(dp(8), dp(6), dp(8), navH + dp(10))
+            setPadding(dp(10), dp(4), dp(10), navH + dp(8))
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 Gravity.BOTTOM
             )
         }
+        bottomWrapperView = bottomWrapper
 
         val confirmChip = TextView(context).apply {
             visibility = View.GONE
@@ -244,13 +252,13 @@ class ScreenTranslateOverlayView(
         val pill = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(4), dp(4), dp(4), dp(4))
+            setPadding(dp(3), dp(3), dp(3), dp(3))
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#EB0B1326"))
-                cornerRadius = dpF(26f)
-                setStroke(dp(1), Color.parseColor("#664DA3FF"))
+                setColor(Color.parseColor("#BF0B1326"))
+                cornerRadius = dpF(22f)
+                setStroke(dp(1), Color.parseColor("#40FFFFFF"))
             }
-            elevation = dpF(12f)
+            elevation = dpF(8f)
         }
 
         val tabBn = createTopTab("বাংলা") { switchScreenLanguage(LANG_BANGLA) }
@@ -270,11 +278,11 @@ class ScreenTranslateOverlayView(
     private fun createTopTab(label: String, onClick: () -> Unit): TextView = TextView(context).apply {
         text = label
         gravity = Gravity.CENTER
-        setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
         typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-        minimumWidth = dp(68)
-        minimumHeight = dp(38)
-        setPadding(dp(14), dp(8), dp(14), dp(8))
+        minimumWidth = dp(58)
+        minimumHeight = dp(34)
+        setPadding(dp(12), dp(6), dp(12), dp(6))
         setOnClickListener { onClick() }
     }
 
@@ -308,13 +316,13 @@ class ScreenTranslateOverlayView(
         val bar = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(4), dp(4), dp(4), dp(4))
+            setPadding(dp(3), dp(3), dp(3), dp(3))
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#EE0B1326"))
-                cornerRadius = dpF(26f)
-                setStroke(dp(1), Color.parseColor("#554DA3FF"))
+                setColor(Color.parseColor("#BF0B1326"))
+                cornerRadius = dpF(22f)
+                setStroke(dp(1), Color.parseColor("#40FFFFFF"))
             }
-            elevation = dpF(12f)
+            elevation = dpF(8f)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
@@ -430,6 +438,23 @@ class ScreenTranslateOverlayView(
             chip.visibility = View.VISIBLE
         } else {
             chip.visibility = View.GONE
+        }
+    }
+
+    private fun setChromeVisible(visible: Boolean) {
+        chromeVisible = visible
+        val top = topStackView
+        val bottom = bottomWrapperView
+        if (visible) {
+            top?.visibility = View.VISIBLE
+            bottom?.visibility = View.VISIBLE
+            top?.animate()?.alpha(1f)?.translationY(0f)?.setDuration(180L)?.start()
+            bottom?.animate()?.alpha(1f)?.translationY(0f)?.setDuration(180L)?.start()
+        } else {
+            top?.animate()?.alpha(0f)?.translationY(-dpF(20f))?.setDuration(180L)
+                ?.withEndAction { if (!chromeVisible) top.visibility = View.GONE }?.start()
+            bottom?.animate()?.alpha(0f)?.translationY(dpF(20f))?.setDuration(180L)
+                ?.withEndAction { if (!chromeVisible) bottom.visibility = View.GONE }?.start()
         }
     }
 

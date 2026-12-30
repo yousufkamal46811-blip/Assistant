@@ -6,17 +6,23 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.PixelFormat
+import android.graphics.Rect
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.text.Editable
+import android.text.InputType
 import android.text.TextUtils
+import android.text.TextWatcher
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
 import android.view.WindowManager
+import android.view.inputmethod.InputMethodManager
+import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
@@ -29,12 +35,15 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
 
 class ScreenTranslateOverlayView(
     private val context: Context,
     private val screenshot: Bitmap,
     initialTargetLang: String,
+    private val statusBarCutoffY: Int,
+    private val navBarCutoffY: Int,
     private val onDismissRequest: () -> Unit
 ) {
     private val windowManager =
@@ -49,6 +58,7 @@ class ScreenTranslateOverlayView(
     private var rootView: FrameLayout? = null
     private var zoomCanvas: ZoomableTranslateCanvasView? = null
     private var statusBadge: TextView? = null
+    private var zoomLensBannerBtn: TextView? = null
     private var zoomLabelView: TextView? = null
     private var multiToggleBtn: TextView? = null
     private var multiConfirmChip: TextView? = null
@@ -64,13 +74,20 @@ class ScreenTranslateOverlayView(
     private var sheetTabEn: TextView? = null
     private var sheetTabOrig: TextView? = null
     private var sheetStatusLine: TextView? = null
+    private var selectorScrollView: ScrollView? = null
     private var selectorView: PartialTextSelectorView? = null
+    private var inlineEditView: EditText? = null
+    private var editToggleBtn: TextView? = null
+    private var wordChipsScroll: HorizontalScrollView? = null
     private var wordChipsRow: LinearLayout? = null
     private var sheetCopySelectedBtn: TextView? = null
 
     private var blocks: List<DetectedTextBlock> = emptyList()
     private var currentDisplayMode: String = initialTargetLang
     private var languageSwitchJob: Job? = null
+    private var superScanJob: Job? = null
+    private var isSuperScanning: Boolean = false
+    private var lastSharpenedCrop: Bitmap? = null
 
     private var popupBlocks: List<DetectedTextBlock> = emptyList()
     private var popupMode: String = initialTargetLang
@@ -78,6 +95,7 @@ class ScreenTranslateOverlayView(
     private var popupJob: Job? = null
     private var currentPopupText: String = ""
     private var currentSelectedSubstring: String = ""
+    private var isInlineEditMode: Boolean = false
     private var chromeVisible = true
     private var dismissed = false
 
@@ -88,6 +106,7 @@ class ScreenTranslateOverlayView(
             override fun dispatchKeyEvent(event: KeyEvent): Boolean {
                 if (event.keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP) {
                     when {
+                        isInlineEditMode -> setInlineEditMode(false)
                         sheetBackdrop?.visibility == View.VISIBLE -> closePartialSheet()
                         zoomCanvas?.isMultiSelectMode() == true -> toggleMultiSelectMode(false)
                         !chromeVisible -> setChromeVisible(true)
@@ -102,7 +121,7 @@ class ScreenTranslateOverlayView(
         container.requestFocus()
         container.setBackgroundColor(Color.BLACK)
 
-        // 1. Google-Lens Two-Pass 5x Zoomable Canvas (zero full-width top slab!)
+        // 1. Google-Lens Two-Pass 5x Zoomable Canvas
         val canvas = ZoomableTranslateCanvasView(
             context = context,
             screenshot = screenshot,
@@ -121,12 +140,12 @@ class ScreenTranslateOverlayView(
         zoomCanvas = canvas
         container.addView(canvas)
 
-        // 2. Compact Bottom Dock ONLY (status toast + compact [বাংলা | English | মূল] pill + zoom/copy bar)
+        // 2. Compact Bottom Dock ONLY
         val bottomDock = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
             val navH = getNavigationBarHeight()
-            setPadding(dp(10), dp(4), dp(10), navH + dp(8))
+            setPadding(dp(8), dp(4), dp(8), navH + dp(8))
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT,
@@ -135,7 +154,7 @@ class ScreenTranslateOverlayView(
         }
         bottomDockView = bottomDock
 
-        // Small transient status pill (auto-hides once translation finishes)
+        // Transient status pill
         val badge = TextView(context).apply {
             text = if (currentDisplayMode == LANG_ENGLISH) "Scanning screen..." else "স্ক্রিন স্ক্যান করা হচ্ছে..."
             setTextColor(Color.WHITE)
@@ -156,6 +175,42 @@ class ScreenTranslateOverlayView(
         }
         statusBadge = badge
         bottomDock.addView(badge)
+
+        // 1-tap button offered after zoomed super-scan: "জুম করা অংশটি Google Lens-এ খুলুন"
+        val zoomedLensBtn = TextView(context).apply {
+            visibility = View.GONE
+            text = "🔍 জুম করা অংশটি Google Lens-এ খুলুন"
+            setTextColor(Color.parseColor("#FF070C18"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            minimumHeight = dp(38)
+            setPadding(dp(14), dp(7), dp(14), dp(7))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#FF4DA3FF"))
+                cornerRadius = dpF(19f)
+                setStroke(dp(1), Color.parseColor("#88FFFFFF"))
+            }
+            elevation = dpF(10f)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = dp(6)
+            }
+            setOnClickListener {
+                val crop = lastSharpenedCrop
+                if (crop != null && !crop.isRecycled) {
+                    uiScope.launch {
+                        GoogleLensBridge.openInGoogleLensAsync(context, crop)
+                    }
+                } else {
+                    sendCurrentViewToGoogleLens()
+                }
+            }
+        }
+        zoomLensBannerBtn = zoomedLensBtn
+        bottomDock.addView(zoomedLensBtn)
 
         val confirmChip = TextView(context).apply {
             visibility = View.GONE
@@ -187,20 +242,21 @@ class ScreenTranslateOverlayView(
         multiConfirmChip = confirmChip
         bottomDock.addView(confirmChip)
 
-        // Compact wrap_content [ বাংলা | English | মূল ] pill (height 34dp, 88% translucent)
+        // Compact floating pill: [ বাংলা | English | মূল | Lens ]
         bottomDock.addView(buildCompactLanguagePill())
 
-        // Compact Bottom Zoom & Copy Toolbar
+        // Compact bottom toolbar: [ − ] [ ১০০% ] [ + ] | [🔍 ঘোলা স্ক্যান] | [✂️ বহু-লাইন] | [সব কপি] | [✕]
         bottomDock.addView(buildCompactBottomBar())
 
         container.addView(bottomDock)
 
-        // 3. Infinix-Style Partial Copy Bottom Sheet
+        // 3. Infinix-Style Partial Copy Bottom Sheet with inline [✏️ ঠিক করুন] EditText toggle
         val sheetOverlay = buildPartialCopySheet()
         sheetOverlay.visibility = View.GONE
         sheetBackdrop = sheetOverlay
         container.addView(sheetOverlay)
 
+        @Suppress("DEPRECATION")
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.MATCH_PARENT,
@@ -214,6 +270,7 @@ class ScreenTranslateOverlayView(
                 layoutInDisplayCutoutMode =
                     WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
             }
+            softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
             gravity = Gravity.TOP or Gravity.START
         }
 
@@ -234,14 +291,14 @@ class ScreenTranslateOverlayView(
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(3), dp(2), dp(3), dp(2))
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#E00B1326")) // ~88% translucent dark
+                setColor(Color.parseColor("#E00B1326"))
                 cornerRadius = dpF(18f)
                 setStroke(dp(1), Color.parseColor("#33FFFFFF"))
             }
             elevation = dpF(10f)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
-                dp(34)
+                dp(36)
             ).apply {
                 bottomMargin = dp(6)
             }
@@ -251,6 +308,18 @@ class ScreenTranslateOverlayView(
         val tabEn = createPillTab("English") { switchScreenLanguage(LANG_ENGLISH) }
         val tabOrig = createPillTab("মূল") { switchScreenLanguage(LANG_ORIGINAL) }
 
+        val sep = View(context).apply {
+            setBackgroundColor(Color.parseColor("#44FFFFFF"))
+            layoutParams = LinearLayout.LayoutParams(dp(1), dp(18)).apply {
+                marginStart = dp(2)
+                marginEnd = dp(2)
+            }
+        }
+
+        val lensTab = createPillTab("Lens") { sendCurrentViewToGoogleLens() }.apply {
+            setTextColor(Color.parseColor("#FF7CC4FF"))
+        }
+
         langTabBn = tabBn
         langTabEn = tabEn
         langTabOrig = tabOrig
@@ -258,6 +327,8 @@ class ScreenTranslateOverlayView(
         pill.addView(tabBn)
         pill.addView(tabEn)
         pill.addView(tabOrig)
+        pill.addView(sep)
+        pill.addView(lensTab)
         return pill
     }
 
@@ -266,7 +337,7 @@ class ScreenTranslateOverlayView(
         gravity = Gravity.CENTER
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
         typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-        setPadding(dp(14), dp(4), dp(14), dp(4))
+        setPadding(dp(13), dp(4), dp(13), dp(4))
         layoutParams = LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.WRAP_CONTENT,
             LinearLayout.LayoutParams.MATCH_PARENT
@@ -300,11 +371,8 @@ class ScreenTranslateOverlayView(
         }
     }
 
-    private fun buildCompactBottomBar(): LinearLayout {
-        val bar = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(3), dp(3), dp(3), dp(3))
+    private fun buildCompactBottomBar(): FrameLayout {
+        val wrapper = FrameLayout(context).apply {
             background = GradientDrawable().apply {
                 setColor(Color.parseColor("#E00B1326"))
                 cornerRadius = dpF(22f)
@@ -317,14 +385,29 @@ class ScreenTranslateOverlayView(
             )
         }
 
-        val zoomOut = createCompactBarBtn("−", "#FF1A2540", weight = 0.72f) {
+        val hScroll = HorizontalScrollView(context).apply {
+            isHorizontalScrollBarEnabled = false
+            isFillViewport = true
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        val bar = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(3), dp(3), dp(3), dp(3))
+        }
+
+        val zoomOut = createCompactBarBtn("−", "#FF1A2540", padH = 9) {
             zoomCanvas?.zoomOut()
         }
-        val zoomTxt = createCompactBarBtn("১০০%", "#FF111B33", weight = 0.95f) {
+        val zoomTxt = createCompactBarBtn("১০০%", "#FF111B33", padH = 8) {
             zoomCanvas?.resetZoom()
         }
         zoomLabelView = zoomTxt
-        val zoomIn = createCompactBarBtn("+", "#FF1A2540", weight = 0.72f) {
+        val zoomIn = createCompactBarBtn("+", "#FF1A2540", padH = 9) {
             zoomCanvas?.zoomIn()
         }
 
@@ -336,13 +419,19 @@ class ScreenTranslateOverlayView(
             }
         }
 
-        val multiBtn = createCompactBarBtn("বহু-লাইন", "#FF1A2540", weight = 1.25f) {
+        val superScanBtn = createCompactBarBtn("🔍 ঘোলা স্ক্যান", "#FF18365C", padH = 9) {
+            runZoomedSuperScan()
+        }.apply {
+            setTextColor(Color.parseColor("#FF7CC4FF"))
+        }
+
+        val multiBtn = createCompactBarBtn("✂️ বহু-লাইন", "#FF1A2540", padH = 8) {
             val next = !(zoomCanvas?.isMultiSelectMode() ?: false)
             toggleMultiSelectMode(next)
         }
         multiToggleBtn = multiBtn
 
-        val copyAllBtn = createCompactBarBtn("সব কপি", "#FF0A3B38", weight = 1.15f) {
+        val copyAllBtn = createCompactBarBtn("সব কপি", "#FF0A3B38", padH = 9) {
             val mode = currentDisplayMode
             val joined = blocks.joinToString("\n") { it.textFor(mode) }.trim()
             if (joined.isNotBlank()) {
@@ -356,7 +445,7 @@ class ScreenTranslateOverlayView(
             }
         }
 
-        val closeBtn = createCompactBarBtn("✕", "#FF4C1628", weight = 0.78f) {
+        val closeBtn = createCompactBarBtn("✕", "#FF4C1628", padH = 10) {
             onDismissRequest()
         }
 
@@ -364,37 +453,128 @@ class ScreenTranslateOverlayView(
         bar.addView(zoomTxt)
         bar.addView(zoomIn)
         bar.addView(divider)
+        bar.addView(superScanBtn)
         bar.addView(multiBtn)
         bar.addView(copyAllBtn)
         bar.addView(closeBtn)
-        return bar
+
+        hScroll.addView(bar)
+        wrapper.addView(hScroll)
+        return wrapper
     }
 
     private fun createCompactBarBtn(
         label: String,
         bgHex: String,
-        weight: Float,
+        padH: Int,
         onClick: () -> Unit
     ): TextView = TextView(context).apply {
         text = label
         gravity = Gravity.CENTER
         setTextColor(Color.WHITE)
-        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.2f)
         typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-        minimumHeight = dp(42)
+        minimumHeight = dp(40)
         maxLines = 1
         ellipsize = TextUtils.TruncateAt.END
-        setPadding(dp(4), dp(7), dp(4), dp(7))
+        setPadding(dp(padH), dp(6), dp(padH), dp(6))
         background = GradientDrawable().apply {
             setColor(Color.parseColor(bgHex))
             cornerRadius = dpF(17f)
         }
-        layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, weight)
-            .apply {
-                marginStart = dp(2)
-                marginEnd = dp(2)
-            }
+        layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply {
+            marginStart = dp(2)
+            marginEnd = dp(2)
+        }
         setOnClickListener { onClick() }
+    }
+
+    private fun sendCurrentViewToGoogleLens() {
+        val canvas = zoomCanvas
+        val scale = canvas?.getCurrentScale() ?: 1.0f
+        if (screenshot.isRecycled) return
+
+        uiScope.launch {
+            if (scale > 1.3f && canvas != null) {
+                showStatusMessage("জুম করা অংশ Lens-এ পাঠানো হচ্ছে...")
+                val visibleRect = canvas.getVisibleScreenshotRect()
+                val crop = withContext(Dispatchers.Default) {
+                    ImageEnhanceHelper.createSharpenedZoomCrop(screenshot, visibleRect)
+                }
+                if (crop != null) {
+                    try {
+                        GoogleLensBridge.openInGoogleLensAsync(context, crop)
+                    } finally {
+                        if (!crop.isRecycled) crop.recycle()
+                    }
+                } else {
+                    GoogleLensBridge.openInGoogleLensAsync(context, screenshot)
+                }
+            } else {
+                showStatusMessage("Google Lens-এ পাঠানো হচ্ছে...")
+                GoogleLensBridge.openInGoogleLensAsync(context, screenshot)
+            }
+            mainHandler.postDelayed({
+                if (!dismissed) statusBadge?.visibility = View.GONE
+            }, 900L)
+        }
+    }
+
+    private fun runZoomedSuperScan() {
+        if (isSuperScanning) return
+        val canvas = zoomCanvas ?: return
+        if (screenshot.isRecycled) return
+
+        isSuperScanning = true
+        superScanJob?.cancel()
+        val cropRect: Rect = canvas.getVisibleScreenshotRect()
+        canvas.startGlow()
+        showStatusMessage("২× ঘোলা লেখা ও নাম্বার স্ক্যান হচ্ছে...")
+
+        superScanJob = uiScope.launch {
+            try {
+                val (sharpenedCrop, recovered) = ScreenTranslateController.superScanZoomedRegion(
+                    sourceScreenshot = screenshot,
+                    cropRectInBitmap = cropRect,
+                    existingBlocks = blocks,
+                    statusBarCutoffY = statusBarCutoffY,
+                    navBarCutoffY = navBarCutoffY,
+                    density = density,
+                    targetLang = currentDisplayMode
+                )
+
+                // Replace and recycle previous sharpened crop bitmap
+                val prev = lastSharpenedCrop
+                lastSharpenedCrop = sharpenedCrop
+                if (prev != null && prev !== sharpenedCrop && !prev.isRecycled) {
+                    prev.recycle()
+                }
+                zoomLensBannerBtn?.visibility =
+                    if (sharpenedCrop != null && !sharpenedCrop.isRecycled) View.VISIBLE else View.GONE
+
+                if (recovered.isNotEmpty()) {
+                    val merged = blocks + recovered
+                    blocks = merged
+                    canvas.setBlocks(merged)
+                    val cnt = if (currentDisplayMode == LANG_ENGLISH) {
+                        "${recovered.size}"
+                    } else {
+                        toBanglaDigits(recovered.size.toString())
+                    }
+                    showStatusMessage("নতুন $cnt টি লেখা/নাম্বার পাওয়া গেছে", autoHideMs = 2600L)
+                } else {
+                    showStatusMessage("কোনো নতুন লেখা নেই — Google Lens-এ খুলে দেখুন", autoHideMs = 2600L)
+                }
+            } catch (_: Exception) {
+                showStatusMessage("ঘোলা স্ক্যানে সমস্যা হয়েছে", autoHideMs = 1800L)
+            } finally {
+                isSuperScanning = false
+                canvas.stopGlow()
+            }
+        }
     }
 
     private fun toggleMultiSelectMode(enabled: Boolean) {
@@ -529,7 +709,7 @@ class ScreenTranslateOverlayView(
     }
 
     // =========================================================================
-    // INFINIX-STYLE PARTIAL COPY BOTTOM SHEET
+    // INFINIX-STYLE PARTIAL COPY BOTTOM SHEET + INLINE EDIT TOGGLE
     // =========================================================================
 
     private fun buildPartialCopySheet(): FrameLayout {
@@ -576,17 +756,7 @@ class ScreenTranslateOverlayView(
         }
         sheet.addView(grab)
 
-        val topControlRow = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                bottomMargin = dp(6)
-            }
-        }
-
+        // Row 1: Language tabs [বাংলা | English | মূল লেখা]
         val tabGroup = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             background = GradientDrawable().apply {
@@ -594,7 +764,12 @@ class ScreenTranslateOverlayView(
                 cornerRadius = dpF(16f)
             }
             setPadding(dp(3), dp(3), dp(3), dp(3))
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = dp(6)
+            }
         }
         val stBn = createSheetTab("বাংলা") { switchPopupLanguage(LANG_BANGLA) }
         val stEn = createSheetTab("English") { switchPopupLanguage(LANG_ENGLISH) }
@@ -605,23 +780,64 @@ class ScreenTranslateOverlayView(
         tabGroup.addView(stBn)
         tabGroup.addView(stEn)
         tabGroup.addView(stOrig)
-        topControlRow.addView(tabGroup)
+        sheet.addView(tabGroup)
+
+        // Row 2: Tools [✏️ ঠিক করুন] [A−] [A+] [সবটুকু]
+        val toolsRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = dp(4)
+            }
+        }
+        val editBtn = createSmallSheetTool("✏️ ঠিক করুন") {
+            setInlineEditMode(!isInlineEditMode)
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                marginEnd = dp(4)
+            }
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#FF1C3554"))
+                cornerRadius = dpF(12f)
+                setStroke(dp(1), Color.parseColor("#554DA3FF"))
+            }
+            setTextColor(Color.parseColor("#FF93C5FD"))
+        }
+        editToggleBtn = editBtn
+        toolsRow.addView(editBtn)
+
+        val spacer = View(context).apply {
+            layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
+        }
+        toolsRow.addView(spacer)
 
         val fontMinus = createSmallSheetTool("A−") {
             popupFontSp = (popupFontSp - 2f).coerceAtLeast(18f)
             selectorView?.setTextSizeSp(popupFontSp)
+            inlineEditView?.setTextSize(TypedValue.COMPLEX_UNIT_SP, popupFontSp)
         }
         val fontPlus = createSmallSheetTool("A+") {
             popupFontSp = (popupFontSp + 2f).coerceAtMost(32f)
             selectorView?.setTextSizeSp(popupFontSp)
+            inlineEditView?.setTextSize(TypedValue.COMPLEX_UNIT_SP, popupFontSp)
         }
         val selectAllBtn = createSmallSheetTool("সবটুকু") {
-            selectorView?.selectAll()
+            if (isInlineEditMode) {
+                inlineEditView?.selectAll()
+            } else {
+                selectorView?.selectAll()
+            }
         }
-        topControlRow.addView(fontMinus)
-        topControlRow.addView(fontPlus)
-        topControlRow.addView(selectAllBtn)
-        sheet.addView(topControlRow)
+        toolsRow.addView(fontMinus)
+        toolsRow.addView(fontPlus)
+        toolsRow.addView(selectAllBtn)
+        sheet.addView(toolsRow)
 
         val statusLine = TextView(context).apply {
             text = "হ্যান্ডেল টেনে অথবা শব্দে ট্যাপ করে অংশ সিলেক্ট করুন"
@@ -646,22 +862,59 @@ class ScreenTranslateOverlayView(
             }
         }
 
-        val maxScrollHeight = (context.resources.displayMetrics.heightPixels * 0.30f).toInt()
+        val maxScrollHeight = (context.resources.displayMetrics.heightPixels * 0.28f).toInt()
         val scroll = object : ScrollView(context) {
             override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
                 val capped = MeasureSpec.makeMeasureSpec(maxScrollHeight, MeasureSpec.AT_MOST)
                 super.onMeasure(widthMeasureSpec, capped)
             }
         }
+        selectorScrollView = scroll
 
         val selector = PartialTextSelectorView(context) { selected ->
-            currentSelectedSubstring = selected
-            updateSelectedCopyButtonText(selected)
+            if (!isInlineEditMode) {
+                currentSelectedSubstring = selected
+                updateSelectedCopyButtonText(selected)
+            }
         }
         selector.setTextSizeSp(popupFontSp)
         selectorView = selector
         scroll.addView(selector)
         selectorBox.addView(scroll)
+
+        // Inline EditText for fixing blurry digits/letters before copying
+        val editBox = EditText(context).apply {
+            visibility = View.GONE
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.parseColor("#FF64748B"))
+            hint = "এখানে ভুল অক্ষর বা নাম্বার ঠিক করুন..."
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, popupFontSp)
+            background = null
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            gravity = Gravity.TOP or Gravity.START
+            inputType = InputType.TYPE_CLASS_TEXT or
+                InputType.TYPE_TEXT_FLAG_MULTI_LINE or
+                InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            maxLines = 6
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT
+            )
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+                override fun afterTextChanged(s: Editable?) {
+                    if (isInlineEditMode) {
+                        val updated = s?.toString().orEmpty()
+                        currentPopupText = updated
+                        currentSelectedSubstring = updated
+                        updateSelectedCopyButtonText(updated)
+                    }
+                }
+            })
+        }
+        inlineEditView = editBox
+        selectorBox.addView(editBox)
         sheet.addView(selectorBox)
 
         val chipsScroll = HorizontalScrollView(context).apply {
@@ -673,6 +926,7 @@ class ScreenTranslateOverlayView(
                 bottomMargin = dp(10)
             }
         }
+        wordChipsScroll = chipsScroll
         val chipsLinear = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -687,9 +941,13 @@ class ScreenTranslateOverlayView(
         }
 
         val copySelected = createSheetActionBtn("অংশ কপি", "#FF00E5C0", "#FF070C18", weight = 1.4f) {
-            val toCopy = currentSelectedSubstring.trim().ifEmpty { currentPopupText.trim() }
-            if (toCopy.isNotEmpty()) {
-                copyToClipboard(toCopy)
+            val activeText = if (isInlineEditMode) {
+                inlineEditView?.text?.toString().orEmpty().trim()
+            } else {
+                currentSelectedSubstring.trim().ifEmpty { currentPopupText.trim() }
+            }
+            if (activeText.isNotEmpty()) {
+                copyToClipboard(activeText)
                 Toast.makeText(context, "সিলেক্ট করা অংশ কপি হয়েছে", Toast.LENGTH_SHORT).show()
                 closePartialSheet()
             }
@@ -697,8 +955,13 @@ class ScreenTranslateOverlayView(
         sheetCopySelectedBtn = copySelected
 
         val copyFull = createSheetActionBtn("পুরো লাইন", "#FF1E2C4A", "#FFFFFFFF", weight = 1.0f) {
-            if (currentPopupText.isNotBlank()) {
-                copyToClipboard(currentPopupText)
+            val fullText = if (isInlineEditMode) {
+                inlineEditView?.text?.toString().orEmpty()
+            } else {
+                currentPopupText
+            }
+            if (fullText.isNotBlank()) {
+                copyToClipboard(fullText)
                 Toast.makeText(context, "পুরো লেখা কপি হয়েছে", Toast.LENGTH_SHORT).show()
                 closePartialSheet()
             }
@@ -715,6 +978,47 @@ class ScreenTranslateOverlayView(
 
         backdrop.addView(sheet)
         return backdrop
+    }
+
+    private fun setInlineEditMode(enabled: Boolean) {
+        isInlineEditMode = enabled
+        val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+        if (enabled) {
+            selectorScrollView?.visibility = View.GONE
+            wordChipsScroll?.visibility = View.GONE
+            inlineEditView?.visibility = View.VISIBLE
+            inlineEditView?.setText(currentPopupText)
+            inlineEditView?.setSelection(currentPopupText.length)
+            inlineEditView?.requestFocus()
+            editToggleBtn?.text = "✓ সম্পন্ন"
+            editToggleBtn?.background = GradientDrawable().apply {
+                setColor(Color.parseColor("#FF00E5C0"))
+                cornerRadius = dpF(12f)
+            }
+            editToggleBtn?.setTextColor(Color.parseColor("#FF070C18"))
+            sheetStatusLine?.text = "ভুল অক্ষর/ডিজিট ঠিক করে 'অংশ কপি' বা '✓ সম্পন্ন' চাপুন"
+            imm?.showSoftInput(inlineEditView, InputMethodManager.SHOW_IMPLICIT)
+        } else {
+            val edited = inlineEditView?.text?.toString().orEmpty()
+            imm?.hideSoftInputFromWindow(inlineEditView?.windowToken, 0)
+            inlineEditView?.clearFocus()
+            inlineEditView?.visibility = View.GONE
+            selectorScrollView?.visibility = View.VISIBLE
+            wordChipsScroll?.visibility = View.VISIBLE
+            editToggleBtn?.text = "✏️ ঠিক করুন"
+            editToggleBtn?.background = GradientDrawable().apply {
+                setColor(Color.parseColor("#FF1C3554"))
+                cornerRadius = dpF(12f)
+                setStroke(dp(1), Color.parseColor("#554DA3FF"))
+            }
+            editToggleBtn?.setTextColor(Color.parseColor("#FF93C5FD"))
+            currentPopupText = edited
+            if (popupBlocks.size == 1 && popupMode != LANG_ORIGINAL) {
+                popupBlocks[0].translations[popupMode] = edited
+                zoomCanvas?.invalidate()
+            }
+            applyPopupText(edited, "হ্যান্ডেল টেনে অথবা শব্দে ট্যাপ করে অংশ সিলেক্ট করুন")
+        }
     }
 
     private fun createSheetTab(label: String, onClick: () -> Unit): TextView = TextView(context).apply {
@@ -736,7 +1040,7 @@ class ScreenTranslateOverlayView(
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
         typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
         minimumHeight = dp(34)
-        setPadding(dp(8), dp(6), dp(8), dp(6))
+        setPadding(dp(9), dp(6), dp(9), dp(6))
         background = GradientDrawable().apply {
             setColor(Color.parseColor("#FF192642"))
             cornerRadius = dpF(12f)
@@ -781,6 +1085,13 @@ class ScreenTranslateOverlayView(
     private fun openPartialSheet(selectedBlocks: List<DetectedTextBlock>) {
         popupBlocks = selectedBlocks
         popupMode = currentDisplayMode
+        if (isInlineEditMode) {
+            isInlineEditMode = false
+            inlineEditView?.visibility = View.GONE
+            selectorScrollView?.visibility = View.VISIBLE
+            wordChipsScroll?.visibility = View.VISIBLE
+            editToggleBtn?.text = "✏️ ঠিক করুন"
+        }
         sheetBackdrop?.visibility = View.VISIBLE
         switchPopupLanguage(popupMode)
     }
@@ -788,12 +1099,34 @@ class ScreenTranslateOverlayView(
     private fun closePartialSheet() {
         popupJob?.cancel()
         popupJob = null
+        if (isInlineEditMode) {
+            val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+            imm?.hideSoftInputFromWindow(inlineEditView?.windowToken, 0)
+            inlineEditView?.clearFocus()
+            isInlineEditMode = false
+        }
         sheetBackdrop?.visibility = View.GONE
         zoomCanvas?.clearSelectedHighlight()
     }
 
     private fun switchPopupLanguage(targetLang: String) {
         popupJob?.cancel()
+        if (isInlineEditMode) {
+            val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+            imm?.hideSoftInputFromWindow(inlineEditView?.windowToken, 0)
+            isInlineEditMode = false
+            inlineEditView?.visibility = View.GONE
+            selectorScrollView?.visibility = View.VISIBLE
+            wordChipsScroll?.visibility = View.VISIBLE
+            editToggleBtn?.text = "✏️ ঠিক করুন"
+            editToggleBtn?.background = GradientDrawable().apply {
+                setColor(Color.parseColor("#FF1C3554"))
+                cornerRadius = dpF(12f)
+                setStroke(dp(1), Color.parseColor("#554DA3FF"))
+            }
+            editToggleBtn?.setTextColor(Color.parseColor("#FF93C5FD"))
+        }
+
         popupMode = targetLang
         updateSheetTabStyles()
 
@@ -910,8 +1243,11 @@ class ScreenTranslateOverlayView(
         dismissed = true
         mainHandler.post {
             languageSwitchJob?.cancel()
+            superScanJob?.cancel()
             popupJob?.cancel()
             uiScope.cancel()
+            val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+            imm?.hideSoftInputFromWindow(inlineEditView?.windowToken, 0)
             rootView?.let { view ->
                 try {
                     windowManager.removeView(view)
@@ -921,6 +1257,10 @@ class ScreenTranslateOverlayView(
             rootView = null
             zoomCanvas = null
             sheetBackdrop = null
+            lastSharpenedCrop?.let {
+                if (!it.isRecycled) it.recycle()
+            }
+            lastSharpenedCrop = null
             for (block in blocks) {
                 block.visualStyle.recyclePatches()
             }

@@ -130,12 +130,18 @@ private fun DashboardScreen(modifier: Modifier = Modifier) {
     val dotSizeDp by AppState.dotSizeDp.collectAsStateWithLifecycle()
     val dotOpacity by AppState.dotOpacity.collectAsStateWithLifecycle()
     val defaultLang by AppState.defaultTargetLang.collectAsStateWithLifecycle()
+    val dotTapAction by AppState.dotTapAction.collectAsStateWithLifecycle()
+    val dotLongPressAction by AppState.dotLongPressAction.collectAsStateWithLifecycle()
 
     DisposableEffect(lifecycleOwner, context) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 status = PermissionHelper.readSetupStatus(context)
-                QuickAccessibilityService.instance?.syncEdgeDotState()
+                if (PrefsHelper.isEdgeDotEnabled(context)) {
+                    QuickAccessibilityService.instance?.syncEdgeDotState()
+                } else {
+                    FloatingDotManager.hide()
+                }
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -229,8 +235,16 @@ private fun DashboardScreen(modifier: Modifier = Modifier) {
                 edgeDotEnabled = edgeDotEnabled,
                 dotSizeDp = dotSizeDp,
                 dotOpacity = dotOpacity,
+                dotTapAction = dotTapAction,
+                dotLongPressAction = dotLongPressAction,
                 onSelectLang = { lang ->
                     PrefsHelper.setDefaultTargetLang(context, lang)
+                },
+                onSelectTapAction = { action ->
+                    PrefsHelper.setDotTapAction(context, action)
+                },
+                onSelectLongPressAction = { action ->
+                    PrefsHelper.setDotLongPressAction(context, action)
                 },
                 onToggleDot = { checked ->
                     if (checked && !PermissionHelper.isOverlayGranted(context)) {
@@ -248,9 +262,11 @@ private fun DashboardScreen(modifier: Modifier = Modifier) {
                     }
                     PrefsHelper.setEdgeDotEnabled(context, checked)
                     val service = QuickAccessibilityService.instance
-                    if (service != null) {
+                    if (!checked) {
+                        FloatingDotManager.hide()
+                    } else if (service != null) {
                         service.syncEdgeDotState()
-                    } else if (checked) {
+                    } else {
                         Toast.makeText(
                             context,
                             "বিন্দু দেখাতে Accessibility সার্ভিস চালু করুন",
@@ -337,7 +353,7 @@ private fun HeaderBanner(completedCount: Int) {
                 )
                 Spacer(modifier = Modifier.height(2.dp))
                 Text(
-                    text = "বাংলা ⇄ English • ৫× জুম • আংশিক কপি",
+                    text = "বাংলা ⇄ English • Lens • ঘোলা স্ক্যান",
                     style = MaterialTheme.typography.bodySmall,
                     color = TextSecondary,
                     maxLines = 1
@@ -536,7 +552,11 @@ private fun LanguageAndDotSettingsCard(
     edgeDotEnabled: Boolean,
     dotSizeDp: Int,
     dotOpacity: Float,
+    dotTapAction: String,
+    dotLongPressAction: String,
     onSelectLang: (String) -> Unit,
+    onSelectTapAction: (String) -> Unit,
+    onSelectLongPressAction: (String) -> Unit,
     onToggleDot: (Boolean) -> Unit,
     onDotSizeChange: (Int) -> Unit,
     onDotOpacityChange: (Float) -> Unit
@@ -704,6 +724,86 @@ private fun LanguageAndDotSettingsCard(
                         inactiveTrackColor = ObsidianBg
                     )
                 )
+            }
+
+            HorizontalDivider(color = ObsidianCardBorder.copy(alpha = 0.7f))
+
+            // 1-Tap Action Selector
+            Text(
+                text = "বিন্দুতে ১-ট্যাপ করলে:",
+                style = MaterialTheme.typography.titleMedium.copy(fontSize = 13.5.sp),
+                color = TextPrimary
+            )
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(16.dp),
+                color = ObsidianBg,
+                border = BorderStroke(1.dp, ObsidianCardBorder)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    LanguageSegmentOption(
+                        label = "স্ক্রিন অনুবাদ",
+                        selected = dotTapAction == DOT_ACTION_TRANSLATE,
+                        activeColor = BrandCyan,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("dot_tap_translate_option"),
+                        onClick = { onSelectTapAction(DOT_ACTION_TRANSLATE) }
+                    )
+                    LanguageSegmentOption(
+                        label = "Google Lens",
+                        selected = dotTapAction == DOT_ACTION_LENS,
+                        activeColor = BrandSky,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("dot_tap_lens_option"),
+                        onClick = { onSelectTapAction(DOT_ACTION_LENS) }
+                    )
+                }
+            }
+
+            // Long-Press (450ms) Action Selector
+            Text(
+                text = "চেপে ধরলে (450ms):",
+                style = MaterialTheme.typography.titleMedium.copy(fontSize = 13.5.sp),
+                color = TextPrimary
+            )
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(16.dp),
+                color = ObsidianBg,
+                border = BorderStroke(1.dp, ObsidianCardBorder)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    LanguageSegmentOption(
+                        label = "Google Lens",
+                        selected = dotLongPressAction == DOT_ACTION_LENS,
+                        activeColor = BrandSky,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("dot_long_lens_option"),
+                        onClick = { onSelectLongPressAction(DOT_ACTION_LENS) }
+                    )
+                    LanguageSegmentOption(
+                        label = "স্ক্রিন অনুবাদ",
+                        selected = dotLongPressAction == DOT_ACTION_TRANSLATE,
+                        activeColor = BrandCyan,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("dot_long_translate_option"),
+                        onClick = { onSelectLongPressAction(DOT_ACTION_TRANSLATE) }
+                    )
+                }
             }
         }
     }

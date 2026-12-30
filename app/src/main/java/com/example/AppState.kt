@@ -54,6 +54,9 @@ const val LANG_BANGLA = "bn"
 const val LANG_ENGLISH = "en"
 const val LANG_ORIGINAL = "orig"
 
+const val DOT_ACTION_TRANSLATE = "translate"
+const val DOT_ACTION_LENS = "lens"
+
 data class SetupStatus(
     val accessibilityEnabled: Boolean = false,
     val overlayGranted: Boolean = false,
@@ -82,11 +85,19 @@ object AppState {
     private val _defaultTargetLang = MutableStateFlow(LANG_BANGLA)
     val defaultTargetLang: StateFlow<String> = _defaultTargetLang.asStateFlow()
 
+    private val _dotTapAction = MutableStateFlow(DOT_ACTION_TRANSLATE)
+    val dotTapAction: StateFlow<String> = _dotTapAction.asStateFlow()
+
+    private val _dotLongPressAction = MutableStateFlow(DOT_ACTION_LENS)
+    val dotLongPressAction: StateFlow<String> = _dotLongPressAction.asStateFlow()
+
     fun loadFromPrefs(context: Context) {
         _edgeDotEnabled.value = PrefsHelper.isEdgeDotEnabled(context)
         _dotSizeDp.value = PrefsHelper.getDotSizeDp(context)
         _dotOpacity.value = PrefsHelper.getDotOpacity(context)
         _defaultTargetLang.value = PrefsHelper.getDefaultTargetLang(context)
+        _dotTapAction.value = PrefsHelper.getDotTapAction(context)
+        _dotLongPressAction.value = PrefsHelper.getDotLongPressAction(context)
     }
 
     fun setEdgeDotEnabled(enabled: Boolean) {
@@ -104,6 +115,14 @@ object AppState {
     fun setDefaultTargetLang(lang: String) {
         _defaultTargetLang.value = if (lang == LANG_ENGLISH) LANG_ENGLISH else LANG_BANGLA
     }
+
+    fun setDotTapAction(action: String) {
+        _dotTapAction.value = if (action == DOT_ACTION_LENS) DOT_ACTION_LENS else DOT_ACTION_TRANSLATE
+    }
+
+    fun setDotLongPressAction(action: String) {
+        _dotLongPressAction.value = if (action == DOT_ACTION_TRANSLATE) DOT_ACTION_TRANSLATE else DOT_ACTION_LENS
+    }
 }
 
 object PrefsHelper {
@@ -114,6 +133,8 @@ object PrefsHelper {
     private const val KEY_DEFAULT_TARGET_LANG = "default_target_lang"
     private const val KEY_PILL_Y_RATIO = "pill_y_ratio"
     private const val KEY_PILL_ON_RIGHT = "pill_on_right"
+    private const val KEY_DOT_TAP_ACTION = "dot_tap_action"
+    private const val KEY_DOT_LONG_PRESS_ACTION = "dot_long_press_action"
 
     const val MIN_DOT_SIZE_DP = 8
     const val MAX_DOT_SIZE_DP = 24
@@ -163,6 +184,28 @@ object PrefsHelper {
         val normalized = if (lang == LANG_ENGLISH) LANG_ENGLISH else LANG_BANGLA
         prefs(context).edit().putString(KEY_DEFAULT_TARGET_LANG, normalized).apply()
         AppState.setDefaultTargetLang(normalized)
+    }
+
+    fun getDotTapAction(context: Context): String {
+        val value = prefs(context).getString(KEY_DOT_TAP_ACTION, DOT_ACTION_TRANSLATE)
+        return if (value == DOT_ACTION_LENS) DOT_ACTION_LENS else DOT_ACTION_TRANSLATE
+    }
+
+    fun setDotTapAction(context: Context, action: String) {
+        val normalized = if (action == DOT_ACTION_LENS) DOT_ACTION_LENS else DOT_ACTION_TRANSLATE
+        prefs(context).edit().putString(KEY_DOT_TAP_ACTION, normalized).apply()
+        AppState.setDotTapAction(normalized)
+    }
+
+    fun getDotLongPressAction(context: Context): String {
+        val value = prefs(context).getString(KEY_DOT_LONG_PRESS_ACTION, DOT_ACTION_LENS)
+        return if (value == DOT_ACTION_TRANSLATE) DOT_ACTION_TRANSLATE else DOT_ACTION_LENS
+    }
+
+    fun setDotLongPressAction(context: Context, action: String) {
+        val normalized = if (action == DOT_ACTION_TRANSLATE) DOT_ACTION_TRANSLATE else DOT_ACTION_LENS
+        prefs(context).edit().putString(KEY_DOT_LONG_PRESS_ACTION, normalized).apply()
+        AppState.setDotLongPressAction(normalized)
     }
 
     fun getPillYRatio(context: Context): Float =

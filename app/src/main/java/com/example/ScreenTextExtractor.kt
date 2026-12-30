@@ -28,9 +28,13 @@ object ScreenTextExtractor {
         "^\\s*[✓✔vV?]*\\s*\\d{1,2}:\\d{2}(\\s*([aApP][mM]|[vV✓✔ডিভি]+))?\\s*$"
     )
 
-    private val NUMERIC_NOISE_REGEX = Regex(
-        "^[\\d.,+$€£৳%\\-:/\\s]+(KB/s|MB/s|B/s|4G|5G|LTE)?$",
+    private val SPEED_OR_SIGNAL_REGEX = Regex(
+        "^\\s*[\\d.,]+\\s*(KB/s|MB/s|B/s|4G|5G|LTE|%)\\s*$",
         RegexOption.IGNORE_CASE
+    )
+
+    private val SHORT_NON_PHONE_NUMERIC_REGEX = Regex(
+        "^[\\d.,+$€£৳%\\-:/()\\s]+$"
     )
 
     private val SENT_RECEIVED_SUFFIX = Regex(
@@ -282,7 +286,7 @@ object ScreenTextExtractor {
         // 5. Sort reading order and compute Google-Lens per-line background patches + ink color ONCE
         return finalBlocks
             .sortedWith(compareBy({ it.bounds.top / 20 }, { it.bounds.left }))
-            .take(75)
+            .take(90)
             .mapIndexed { idx, block ->
                 val style = InPlaceBackgroundSampler.sampleStyle(
                     bitmap = bitmap,
@@ -292,6 +296,94 @@ object ScreenTextExtractor {
                     density = density
                 )
                 block.copy(id = idx + 1, visualStyle = style)
+            }
+    }
+
+    /**
+     * Merges [secondary] OCR lines into [primary], keeping only lines whose bounding box
+     * has IoU < [iouThreshold] against every line already in [out].
+     */
+    fun mergeOcrLinesByIoU(
+        primary: List<RawOcrLine>,
+        secondary: List<RawOcrLine>,
+        iouThreshold: Float = 0.25f
+    ): List<RawOcrLine> {
+        val merged = ArrayList<RawOcrLine>(primary.size + secondary.size)
+        for (line in primary) {
+            val dup = merged.any { existing ->
+                computeIoU(existing.bounds, line.bounds) >= iouThreshold
+            }
+            if (!dup) merged.add(line)
+        }
+        for (candidate in secondary) {
+            val overlaps = merged.any { existing ->
+                computeIoU(existing.bounds, candidate.bounds) >= iouThreshold
+            }
+            if (!overlaps) {
+                merged.add(candidate)
+            }
+        }
+        return merged
+    }
+
+    /**
+     * Builds styled [DetectedTextBlock]s from newly recovered zoomed super-scan lines,
+     * skipping any line overlapping existing blocks (IoU >= 0.25f or strong containment).
+     */
+    fun buildRecoveredBlocks(
+        fullScreenshot: Bitmap,
+        recoveredOcrLines: List<RawOcrLine>,
+        existingBlocks: List<DetectedTextBlock>,
+        statusBarCutoffY: Int,
+        navBarCutoffY: Int,
+        density: Float
+    ): List<DetectedTextBlock> {
+        val bw = fullScreenshot.width
+        val bh = fullScreenshot.height
+        val nextStartId = (existingBlocks.maxOfOrNull { it.id } ?: 0) + 1
+        val kept = mutableListOf<RawOcrLine>()
+
+        for (line in recoveredOcrLines) {
+            val clamped = clampRect(line.bounds, bw, bh)
+            val cleaned = line.text.replace(Regex("\\s+"), " ").trim()
+            if (!isInsideSafeContentArea(clamped, statusBarCutoffY, navBarCutoffY)) continue
+            if (!isTranslatableText(cleaned)) continue
+            if (clamped.width() < 8 || clamped.height() < 6) continue
+
+            val overlapsExistingBlock = existingBlocks.any { block ->
+                block.originalLineRects.any { r ->
+                    computeIoU(r, clamped) >= 0.25f || containmentRatio(r, clamped) >= 0.65f
+                }
+            }
+            if (overlapsExistingBlock) continue
+
+            val overlapsNew = kept.any { computeIoU(it.bounds, clamped) >= 0.25f }
+            if (!overlapsNew) {
+                kept.add(RawOcrLine(cleaned, clamped))
+            }
+        }
+
+        if (kept.isEmpty()) return emptyList()
+
+        return kept
+            .sortedWith(compareBy({ it.bounds.top / 16 }, { it.bounds.left }))
+            .mapIndexed { idx, line ->
+                val lineRects = listOf(Rect(line.bounds))
+                val style = InPlaceBackgroundSampler.sampleStyle(
+                    bitmap = fullScreenshot,
+                    bounds = line.bounds,
+                    lineRects = lineRects,
+                    screenWidth = bw,
+                    density = density
+                )
+                DetectedTextBlock(
+                    id = nextStartId + idx,
+                    originalText = line.text,
+                    bounds = Rect(line.bounds),
+                    originalLineRects = lineRects,
+                    fromOcr = true,
+                    visualStyle = style
+                )
             }
     }
 
@@ -416,31 +508,65 @@ object ScreenTextExtractor {
         return rect.width() > 0 && rect.height() > 0
     }
 
+    fun isPhoneOrNumericId(text: String): Boolean {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return false
+        if (TIMESTAMP_REGEX.matches(trimmed) || SPEED_OR_SIGNAL_REGEX.matches(trimmed)) return false
+        val digitCount = trimmed.count { it.isDigit() || it.code in 0x09E6..0x09EF }
+        if (digitCount < 5) return false
+        // Allow phone numbers (+880..., 01..., spaced/dashed digits) and numeric IDs
+        return SHORT_NON_PHONE_NUMERIC_REGEX.matches(trimmed) ||
+            trimmed.all { it.isDigit() || it.code in 0x09E6..0x09EF || it in "+-() ./" }
+    }
+
     private fun isTranslatableText(text: String): Boolean {
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return false
         if (TIMESTAMP_REGEX.matches(trimmed)) return false
-        if (NUMERIC_NOISE_REGEX.matches(trimmed)) return false
+        if (SPEED_OR_SIGNAL_REGEX.matches(trimmed)) return false
+
+        // Always keep phone numbers (+880..., 01..., >= 5 digit IDs) and emails!
+        if (isPhoneOrNumericId(trimmed)) return true
+        if (trimmed.contains('@') && trimmed.any { it.isLetterOrDigit() }) return true
+
+        // Filter out tiny pure numeric fragments (< 5 digits) such as "1", "24%", "12/3"
+        if (SHORT_NON_PHONE_NUMERIC_REGEX.matches(trimmed)) return false
 
         var letterCount = 0
         for (ch in trimmed) {
-            if (ch.isLetter() ||
-                ch.code in 0x4E00..0x9FFF ||
+            // Keep single-character CJK/Bangla/Arabic/etc. labels when meaningful
+            if (ch.code in 0x4E00..0x9FFF ||
                 ch.code in 0x3400..0x4DBF ||
                 ch.code in 0x3040..0x30FF ||
                 ch.code in 0xAC00..0xD7AF ||
+                ch.code in 0x0980..0x09FF ||
                 ch.code in 0x0400..0x04FF ||
                 ch.code in 0x0600..0x06FF ||
                 ch.code in 0x0900..0x097F ||
-                ch.code in 0x0980..0x09FF ||
                 ch.code in 0x0E00..0x0E7F ||
                 ch.code in 0x0590..0x05FF
             ) {
+                return true
+            }
+            if (ch.isLetter()) {
                 letterCount++
                 if (letterCount >= 2) return true
             }
         }
         return false
+    }
+
+    fun computeIoU(a: Rect, b: Rect): Float {
+        val left = max(a.left, b.left)
+        val top = max(a.top, b.top)
+        val right = min(a.right, b.right)
+        val bottom = min(a.bottom, b.bottom)
+        if (right <= left || bottom <= top) return 0f
+        val intersection = (right - left).toFloat() * (bottom - top).toFloat()
+        val areaA = max(1, a.width()).toFloat() * max(1, a.height()).toFloat()
+        val areaB = max(1, b.width()).toFloat() * max(1, b.height()).toFloat()
+        val union = areaA + areaB - intersection
+        return if (union > 0f) intersection / union else 0f
     }
 
     private fun containmentRatio(a: Rect, b: Rect): Float {

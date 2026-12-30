@@ -109,6 +109,7 @@ object GoogleTranslateClient {
     private fun shouldSkipNetwork(text: String, targetLang: String): Boolean {
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return true
+        if (ScreenTextExtractor.isPhoneOrNumericId(trimmed)) return true
         return when (targetLang) {
             LANG_BANGLA -> isPureBangla(trimmed)
             LANG_ENGLISH -> isPureAsciiEnglishOrDigits(trimmed)

@@ -9,6 +9,7 @@ import android.graphics.Color
 import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.Typeface
@@ -242,6 +243,25 @@ class ZoomableTranslateCanvasView(
 
     fun getCurrentScale(): Float = currentScale
 
+    fun getVisibleScreenshotRect(): Rect {
+        val w = width.toFloat().coerceAtLeast(1f)
+        val h = height.toFloat().coerceAtLeast(1f)
+        val scaleX = screenshot.width.toFloat() / w
+        val scaleY = screenshot.height.toFloat() / h
+
+        val visViewLeft = (-transX / currentScale).coerceIn(0f, w)
+        val visViewTop = (-transY / currentScale).coerceIn(0f, h)
+        val visViewRight = ((w - transX) / currentScale).coerceIn(visViewLeft + 1f, w)
+        val visViewBottom = ((h - transY) / currentScale).coerceIn(visViewTop + 1f, h)
+
+        return Rect(
+            (visViewLeft * scaleX).toInt().coerceIn(0, max(0, screenshot.width - 2)),
+            (visViewTop * scaleY).toInt().coerceIn(0, max(0, screenshot.height - 2)),
+            (visViewRight * scaleX).toInt().coerceIn(2, max(2, screenshot.width)),
+            (visViewBottom * scaleY).toInt().coerceIn(2, max(2, screenshot.height))
+        )
+    }
+
     fun zoomIn() {
         animateZoomTo((currentScale * 1.45f).coerceAtMost(maxScale), width / 2f, height / 2f)
     }
@@ -468,6 +488,8 @@ class ZoomableTranslateCanvasView(
         }
     }
 
+    private val untouchedBrands = setOf("bkash", "youtube", "pinterest", "chrome")
+
     private fun shouldSkipVisualOverpaint(
         original: String,
         translated: String,
@@ -476,6 +498,10 @@ class ZoomableTranslateCanvasView(
         val o = original.trim()
         val t = translated.trim()
         if (t.isEmpty() || t.equals(o, ignoreCase = true)) return true
+        // Never overpaint phone numbers or numeric IDs — keep original sharp digits visible & tappable
+        if (ScreenTextExtractor.isPhoneOrNumericId(o)) return true
+        // Never overpaint well-known app/brand names
+        if (o.lowercase() in untouchedBrands) return true
         // Skip unchanged Latin brand/app names (e.g., "bKash", "YouTube", "Pinterest") in Bangla mode
         if (targetLang == LANG_BANGLA && isPureAsciiLatin(o) && !containsBangla(t)) {
             return true

@@ -19,7 +19,6 @@ class QuickAccessibilityService : AccessibilityService() {
     private var accessibilityButtonCallback:
         AccessibilityButtonController.AccessibilityButtonCallback? = null
 
-    private var edgeDot: FloatingQuickPill? = null
     private var dotTempHidden = false
 
     override fun onServiceConnected() {
@@ -50,8 +49,7 @@ class QuickAccessibilityService : AccessibilityService() {
 
     private fun cleanup() {
         unregisterAccessibilityButton()
-        edgeDot?.hide()
-        edgeDot = null
+        FloatingDotManager.hide()
         ScreenTranslateController.dismissOverlay()
         instance = null
     }
@@ -95,27 +93,23 @@ class QuickAccessibilityService : AccessibilityService() {
                 !ScreenTranslateController.isOverlayShowing()
 
             if (shouldShow) {
-                if (edgeDot == null) {
-                    edgeDot = FloatingQuickPill(
-                        context = this,
-                        onTranslateClick = {
-                            ScreenTranslateController.startScreenTranslate(this)
-                        }
-                    )
-                }
-                edgeDot?.show()
+                FloatingDotManager.show(this)
             } else {
-                edgeDot?.hide()
+                FloatingDotManager.hide()
             }
         }
     }
 
     fun updateEdgeDotAppearance() {
         mainHandler.post {
-            if (edgeDot != null) {
-                edgeDot?.applyAppearance(revealBriefly = true)
+            if (PrefsHelper.isEdgeDotEnabled(this) &&
+                PermissionHelper.isOverlayGranted(this) &&
+                !dotTempHidden &&
+                !ScreenTranslateController.isOverlayShowing()
+            ) {
+                FloatingDotManager.updateAppearance(this, revealBriefly = true)
             } else {
-                syncEdgeDotState()
+                FloatingDotManager.hide()
             }
         }
     }
@@ -124,7 +118,7 @@ class QuickAccessibilityService : AccessibilityService() {
         dotTempHidden = hidden
         mainHandler.post {
             if (hidden) {
-                edgeDot?.hide()
+                FloatingDotManager.hide()
             } else {
                 syncEdgeDotState()
             }
